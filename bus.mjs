@@ -71,11 +71,14 @@ async function main() {
   if (!items.length) throw new bus.BusError('No buses found.');
   if (opt.list) return printMenu(items);
 
-  const targets = opt.routes.length ? opt.routes.map(q => matchRoute(items, q)) : await pickInteractive(items);
+  const targets = opt.routes.length ? [...new Set(opt.routes.map(q => matchRoute(items, q)))] : await pickInteractive(items);
+  const unavailable = targets.find(it => !bus.isOpen(it.route, it.dep) && bus.nextOpening(it.route) === null);
+  if (unavailable) throw new bus.BusError(`${bus.label(unavailable.route)} has no valid opening time. Pick another bus.`);
   console.log(`\nPlan: ${targets.map(t => bus.label(t.route)).join('  then  ')}\n`);
 
   bus.keepAwake();
   const r = await bus.runPlan(targets.map(t => t.route), {
+    login: me.login,
     early: opt.early,
     interval: opt.interval,
     duration: opt.duration,
@@ -100,9 +103,10 @@ function printMenu(items) {
   console.log('');
   items.forEach((it, i) => {
     const r = it.route;
+    const opensAt = bus.nextOpening(r);
     let when;
     if (bus.isOpen(r, it.dep)) when = `OPEN NOW  ${bus.takenSeats(it.dep) ?? 0}/${r.bus?.capacity ?? '?'} taken`;
-    else if (r.available_time) { const t = bus.nextOpening(r); when = `opens ${bus.clock(t)} (in ${bus.dur(t - bus.serverNow())})`; }
+    else if (opensAt !== null) when = `opens ${bus.clock(opensAt)} (in ${bus.dur(opensAt - bus.serverNow())})`;
     else when = 'no opening time';
     console.log(`  [${i + 1}] ${bus.label(r).padEnd(36)} id ${String(r.id).padEnd(5)} ${when}`);
   });
@@ -119,8 +123,8 @@ async function pickInteractive(items) {
         console.log(`Enter numbers between 1 and ${items.length}.`);
         continue;
       }
-      const chosen = picks.map(n => items[n - 1]);
-      const bad = chosen.find(it => !it.dep && !it.route.available_time);
+      const chosen = [...new Set(picks)].map(n => items[n - 1]);
+      const bad = chosen.find(it => !bus.isOpen(it.route, it.dep) && bus.nextOpening(it.route) === null);
       if (bad) { console.log(`${bus.label(bad.route)} has no opening time, pick another.`); continue; }
       return chosen;
     }

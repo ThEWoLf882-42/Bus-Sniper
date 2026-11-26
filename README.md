@@ -4,13 +4,9 @@ Books a seat on bus-med.1337.ma the moment booking opens (on the hour).
 Works on Windows, macOS and Linux. Needs **Node.js 22 or newer** - check with `node -v`.
 
 - Windows / macOS: install the LTS version from https://nodejs.org
-- Linux (no sudo needed, works on school machines):
-  ```
-  curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
-  # close and reopen the terminal, then:
-  nvm install 22
-  ```
-  The launchers find a Node installed with nvm by themselves.
+- Linux: the launcher uses Node 22 or newer if available. Otherwise it installs
+  Node 22 through [nvm](https://github.com/nvm-sh/nvm#installing-and-updating)
+  without sudo. The first install needs internet access and curl or wget.
 
 ## Start
 
@@ -18,9 +14,15 @@ Works on Windows, macOS and Linux. Needs **Node.js 22 or newer** - check with `n
 |---------|---------|
 | Windows | Double-click `Start GUI.bat` |
 | macOS   | First time: in Terminal, `chmod +x "Start GUI.command"`. Then double-click `Start GUI.command` (if macOS blocks it: right-click > Open) |
-| Linux   | First time: `chmod +x start-gui.sh`. Then run `./start-gui.sh` |
+| Linux   | Run `bash start-gui.sh` |
 
 A console window stays open (that's the bot: keep it open) and the GUI opens in your default browser.
+
+On Linux, run `bash start-gui.sh --setup-node` to install or verify Node without
+opening the GUI. After the first install, open a new Bash or Zsh terminal to use
+`node` and `npm`. To activate them in an already-open terminal, run the source
+command printed by the launcher. With the default nvm directory it is
+`. "$HOME/.nvm/nvm.sh"`.
 
 **Auto-update:** if you got this folder with `git clone`, the start scripts run `git pull`
 first, so you always start the latest version (offline or with local edits it just starts the
@@ -38,6 +40,11 @@ your 42 login. Without a valid access file the app refuses to book.
 2. Click buses in the order you want them (#1 is tried first; #2 only if #1 fails or is full).
 3. Press **Arm**. Keep the console open; the PC is kept awake while armed
    (a closed laptop lid can still put it to sleep).
+
+If a selected bus becomes unavailable, remove it before arming. An armed plan
+uses the account that started it. If you press **Stop** after the booking request
+was sent, the app waits for the reply. If the booking is unconfirmed, check your
+ticket on the bus site before retrying.
 
 When the login expires (every 7 days) it renews by itself in the background while 42 still
 remembers you; otherwise the login window pops up again, also ~1 minute before a bus opens.

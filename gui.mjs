@@ -19,6 +19,7 @@ bus.useCookieFile(join(HERE, 'cookie.txt'));
 
 let user = null, authError = null, latest = null, items = [];
 let job = null;
+let arming = false, savingCookie = false;
 let loginTask = null, loginText = null, autoLogin = true;
 let ready = false; // first login check done
 
@@ -32,10 +33,10 @@ async function refresh() {
     user = null;
     latest = null;
     items = [];
-    if (e instanceof bus.AccessError) job?.controller.abort();
+    if (e instanceof bus.AccessError && job?.running) job.controller.abort(e);
     authError = e instanceof bus.BusError || e instanceof bus.AccessError ? e.message : `Can't reach the bus site (${e.cause?.code ?? e.message})`;
     // logged out (no cookie or it expired): bring up the login once, not in a loop
-    if (e instanceof bus.BusError && autoLogin && canLogin()) {
+    if (e instanceof bus.BusError && autoLogin && !job?.running && !savingCookie && canLogin()) {
       autoLogin = false;
       startLogin().catch(() => {});
     }
@@ -71,7 +72,7 @@ const view = it => {
     name: r.name ?? '?',
     time: r.departure_time ? String(r.departure_time).slice(0, 5) : '',
     open,
-    opensAt: open || !r.available_time ? null : bus.nextOpening(r),
+    opensAt: open ? null : bus.nextOpening(r),
     taken: bus.takenSeats(it.dep),
     capacity: r.bus?.capacity ?? null,
   };
@@ -92,11 +93,15 @@ const state = () => ({
 });
 
 function startJob(ids, dryRun) {
-  const routes = ids.map(id => items.find(it => it.route.id === id)?.route).filter(Boolean);
-  if (!routes.length) throw new bus.BusError('Pick at least one bus.');
+  if (!Array.isArray(ids) || !ids.length) throw new bus.BusError('Pick at least one bus.');
+  const selected = [...new Set(ids)].map(id => items.find(it => it.route.id === id));
+  if (selected.some(it => !it || (!bus.isOpen(it.route, it.dep) && bus.nextOpening(it.route) === null))) {
+    throw new bus.BusError('A selected bus is no longer available. Refresh and review your plan.');
+  }
+  const routes = selected.map(it => it.route);
   const controller = new AbortController();
   job = {
-    id: Date.now(), dryRun, running: true, phase: 'starting', current: null, opensAt: null, log: [], result: null,
+    id: Date.now(), login: user.login, dryRun, running: true, phase: 'starting', current: null, opensAt: null, log: [], result: null,
     targets: routes.map(r => ({ id: r.id, label: bus.label(r) })),
     controller,
   };
@@ -108,8 +113,9 @@ function startJob(ids, dryRun) {
   const release = bus.keepAwake();
   (async () => {
     try {
-      log(await bus.syncClock(12));
+      log(await bus.syncClock(12, controller.signal));
       const r = await bus.runPlan(routes, {
+        login: j.login,
         dryRun,
         signal: controller.signal,
         log,
@@ -117,9 +123,9 @@ function startJob(ids, dryRun) {
         relogin: canLogin() ? deadline => startLogin({ deadline }) : undefined,
       });
       j.result = { ok: !!r?.ok, already: !!r?.already, dry: !!r?.dry, text: bus.describeResult(r) };
-      j.phase = r?.stopped ? 'stopped' : r?.dry ? 'dry' : r?.ok ? 'booked' : r?.already ? 'already' : 'failed';
+      j.phase = r?.unconfirmed ? 'unconfirmed' : r?.stopped ? 'stopped' : r?.dry ? 'dry' : r?.ok ? 'booked' : r?.already ? 'already' : 'failed';
     } catch (e) {
-      const stopped = controller.signal.aborted;
+      const stopped = controller.signal.aborted && !(controller.signal.reason instanceof bus.AccessError);
       j.result = { ok: false, text: stopped ? 'Stopped.' : `Error: ${e.message}` };
       j.phase = stopped ? 'stopped' : 'failed';
     } finally {
@@ -158,22 +164,38 @@ const server = http.createServer(async (req, res) => {
         await refresh();
         return send(200, state());
       case 'POST /api/login':
+        if (job?.running || arming || savingCookie) return send(409, { error: 'Wait for the current action to finish before changing the login.' });
         if (!canLogin()) return send(400, { error: 'No login window available (needs Chrome, Edge, Brave or Firefox, and Node 22+). Paste the cookie instead.' });
         startLogin().catch(() => {});
         return send(200, state());
       case 'POST /api/cookie':
-        await bus.saveCookie(body.cookie);
-        await refresh();
-        if (authError) return send(400, { error: authError });
-        return send(200, state());
+        if (job?.running || arming || loginTask || savingCookie) return send(409, { error: 'Wait for the current action to finish before changing the login.' });
+        savingCookie = true;
+        try {
+          await bus.saveCookie(body.cookie);
+          await refresh();
+          if (authError) return send(400, { error: authError });
+          return send(200, state());
+        } finally {
+          savingCookie = false;
+        }
       case 'POST /api/start':
-        if (job?.running) return send(409, { error: 'Already running - stop it first.' });
-        await refresh();
-        if (!user) return send(400, { error: authError ?? 'Not logged in.' });
-        startJob(body.ids ?? [], !!body.dryRun);
-        return send(200, state());
+        if (job?.running || arming) return send(409, { error: 'A plan is already starting or running.' });
+        if (loginTask || savingCookie) return send(409, { error: 'Wait for login to finish before arming.' });
+        arming = true;
+        try {
+          await refresh();
+          if (!user) return send(400, { error: authError ?? 'Not logged in.' });
+          startJob(body.ids, !!body.dryRun);
+          return send(200, state());
+        } finally {
+          arming = false;
+        }
       case 'POST /api/stop':
-        job?.controller.abort();
+        if (job?.running) {
+          job.controller.abort();
+          job.phase = 'stopping';
+        }
         return send(200, state());
       default:
         return send(404, { error: 'not found' });
