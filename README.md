@@ -43,8 +43,14 @@ your 42 login. Without a valid access file the app refuses to book.
 
 If a selected bus becomes unavailable, remove it before arming. An armed plan
 uses the account that started it. If you press **Stop** after the booking request
-was sent, the app waits for the reply. If the booking is unconfirmed, check your
-ticket on the bus site before retrying.
+was sent, the app waits for the reply.
+
+If the site is down at booking time, the plan stays armed and checks again with
+increasing pauses, up to 30 seconds between checks unless the site asks it to wait
+longer. It retries the same trip until the departure time, or for up to 30 minutes
+when the departure time is unknown. If a booking request may have gone through,
+the app checks for an existing ticket before retrying. If it cannot confirm the
+outcome, check your ticket on the bus site before starting a new plan.
 
 When the login expires (every 7 days) it renews by itself in the background while 42 still
 remembers you; otherwise the login window pops up again, also ~1 minute before a bus opens.

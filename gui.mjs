@@ -99,6 +99,8 @@ function startJob(ids, dryRun) {
     throw new bus.BusError('A selected bus is no longer available. Refresh and review your plan.');
   }
   const routes = selected.map(it => it.route);
+  const departures = new Map(selected.map(({ route, dep }) => [route.id, dep]));
+  const armedAt = bus.serverNow();
   const controller = new AbortController();
   job = {
     id: Date.now(), login: user.login, dryRun, running: true, phase: 'starting', current: null, opensAt: null, log: [], result: null,
@@ -116,6 +118,8 @@ function startJob(ids, dryRun) {
       log(await bus.syncClock(12, controller.signal));
       const r = await bus.runPlan(routes, {
         login: j.login,
+        armedAt,
+        departures,
         dryRun,
         signal: controller.signal,
         log,

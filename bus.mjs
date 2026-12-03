@@ -30,7 +30,8 @@ Options
       --early <ms>       start firing this many ms before opening (default: auto)
       --interval <ms>    gap between requests, except during the 5ms burst
                          from just before to 300ms after opening (default 40)
-      --duration <s>     keep trying this long after opening (default 15)
+      --duration <s>     normal attempts after opening (default 15 seconds)
+                         site outages use slower retries until departure
       --cookie-file <p>  cookie file (default: cookie.txt next to this script)
 
 Login: when you're not logged in (or the login expired) a Chrome/Edge/Brave/
@@ -79,6 +80,7 @@ async function main() {
   bus.keepAwake();
   const r = await bus.runPlan(targets.map(t => t.route), {
     login: me.login,
+    departures: new Map(targets.map(({ route, dep }) => [route.id, dep])),
     early: opt.early,
     interval: opt.interval,
     duration: opt.duration,

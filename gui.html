@@ -92,7 +92,7 @@
   .plan-col { position: sticky; top: 70px; }
   .plan-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
   .phase { font-weight: 600; }
-  .phase.waiting, .phase.preparing, .phase.starting, .phase.stopping, .phase.unconfirmed { background: var(--warn-soft); color: var(--warn); }
+  .phase.waiting, .phase.preparing, .phase.starting, .phase.stopping, .phase.recovering, .phase.unconfirmed { background: var(--warn-soft); color: var(--warn); }
   .phase.firing { background: var(--sel-soft); color: var(--sel); }
   .phase.booked, .phase.dry { background: var(--go-soft); color: var(--go-text); }
   .phase.failed { background: var(--bad-soft); color: var(--bad); }
@@ -379,6 +379,7 @@ function row(it, locked, order) {
 
 const PHASES = {
   starting: 'Starting', waiting: 'Waiting', preparing: 'Getting ready', firing: 'Firing', stopping: 'Stopping',
+  recovering: 'Waiting for bus site',
   booked: 'Booked!', already: 'Already booked', dry: 'Dry run OK', failed: 'Failed', stopped: 'Stopped',
   unconfirmed: 'Check your ticket',
 };
