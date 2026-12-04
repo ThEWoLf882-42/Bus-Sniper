@@ -118,6 +118,31 @@
   .log { margin: 12px 0 0; max-height: 260px; overflow: auto; background: var(--log-bg); color: var(--log-ink); border-radius: 8px;
          padding: 10px; font: 12px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
 
+  /* ticket and passenger list */
+  .ticket-card { margin-bottom: 12px; }
+  .ticket-card .plan-head { margin-bottom: 8px; }
+  .ticket-holder, .roster-person { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .ticket-holder { margin-bottom: 8px; }
+  .avatar { position: relative; display: inline-grid; place-items: center; flex-shrink: 0;
+            width: 32px; height: 32px; border-radius: 50%; overflow: hidden; background: var(--chip);
+            color: var(--ink); font-size: 11px; font-weight: 700; }
+  .ticket-holder .avatar { width: 40px; height: 40px; font-size: 13px; }
+  .avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .ticket-trip { margin: 0; font-weight: 600; }
+  .ticket-details { margin: 4px 0 12px; }
+  .ticket-position { display: inline-flex; gap: 8px; align-items: baseline; border-radius: 8px;
+                     background: var(--sel-soft); color: var(--sel); padding: 4px 12px; margin-bottom: 12px; }
+  .ticket-position strong { font-size: 24px; font-variant-numeric: tabular-nums; }
+  .ticket-message { margin: 8px 0 0; }
+  dialog.card { width: min(460px, calc(100vw - 28px)); max-height: 85vh; overflow: auto; color: var(--ink); }
+  dialog::backdrop { background: rgb(0 0 0 / .45); }
+  dialog .actions { margin-top: 12px; }
+  .roster { padding: 0; list-style: none; }
+  .roster li { display: grid; grid-template-columns: 72px minmax(0, 1fr); align-items: center; padding: 8px; gap: 8px;
+               border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  .roster li.you { background: var(--sel-soft); font-weight: 600; }
+  .roster-group h3 { font-size: 14px; }
+
   /* connect */
   .connect { max-width: 640px; margin: 24px auto; }
   .connect ol { padding-left: 20px; }
@@ -190,6 +215,23 @@
     </div>
 
     <aside class="plan-col">
+      <section class="card ticket-card" id="ticketCard" aria-labelledby="ticketTitle" hidden>
+        <div class="plan-head">
+          <h2 id="ticketTitle">Your ticket</h2>
+          <span class="pill" id="ticketStatus"></span>
+        </div>
+        <div class="ticket-holder" id="ticketHolder"></div>
+        <p class="ticket-trip" id="ticketTrip"></p>
+        <p class="muted small ticket-details" id="ticketDetails"></p>
+        <div class="ticket-position" id="ticketPosition" hidden><span id="positionLabel"></span><strong id="positionNumber"></strong></div>
+        <div class="actions">
+          <button class="ghost" id="viewPassengers" hidden>Passenger list</button>
+          <button class="ghost" id="refreshTicket">Refresh ticket</button>
+          <button class="danger" id="cancelTicket" hidden>Cancel ticket</button>
+        </div>
+        <p class="muted small ticket-message" id="ticketLock" hidden>Cancellation is closed for this departure.</p>
+        <p class="ticket-message" id="ticketMessage" role="status" hidden></p>
+      </section>
       <div class="card">
         <div class="plan-head">
           <h2 id="planTitle">Your plan</h2>
@@ -218,6 +260,27 @@
   </section>
 </main>
 
+<dialog class="card" id="rosterDialog" aria-labelledby="rosterTitle">
+  <div class="plan-head">
+    <h2 id="rosterTitle">Passenger list</h2>
+    <button class="ghost" id="closeRoster" autofocus>Close</button>
+  </div>
+  <p class="muted small" id="rosterTrip"></p>
+  <p id="rosterNote" role="status" hidden></p>
+  <section class="roster-group" id="seatedGroup" hidden><h3>Assigned seats</h3><ul class="roster" id="seatedList"></ul></section>
+  <section class="roster-group" id="waitingGroup" hidden><h3>Waitlist</h3><ul class="roster" id="waitingList"></ul></section>
+  <div class="actions"><button class="ghost" id="refreshRoster">Refresh list</button></div>
+</dialog>
+
+<dialog class="card" id="cancelTicketDialog" aria-labelledby="cancelTicketTitle" aria-describedby="cancelTicketDetail">
+  <h2 id="cancelTicketTitle">Cancel this ticket?</h2>
+  <p id="cancelTicketDetail"></p>
+  <div class="actions">
+    <button class="ghost" id="keepTicket" autofocus>Keep ticket</button>
+    <button class="danger" id="confirmCancelTicket">Cancel ticket</button>
+  </div>
+</dialog>
+
 <script>
 const TOKEN = new URLSearchParams(location.search).get('t');
 const $ = id => document.getElementById(id);
@@ -233,6 +296,8 @@ let place = 'All', query = '';
 let dismissed = store.get('dismissed', 0);
 let wantConnect = false;
 let listKey = '', logKey = '';
+let rosterTicket = null, rosterRequest = 0, cancelTarget = null, cancelBusy = false;
+let ticketHolderKey = '';
 
 const now = () => Date.now() + offset;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -297,7 +362,8 @@ function render() {
   $('cancelConnect').hidden = !S.user;
   renderWho();
   renderLogin();
-  if (!connect) { renderList(); renderPlan(); }
+  if (!connect) { renderTicket(); renderList(); renderPlan(); }
+  else { $('rosterDialog').close(); $('cancelTicketDialog').close(); }
 }
 
 function renderLogin() {
@@ -323,7 +389,6 @@ function renderWho() {
   const parts = [];
   if (S.user) {
     parts.push(`<span class="pill"><b>${esc(S.user.login)}</b></span>`);
-    if (S.latest) parts.push(`<span class="pill">Ticket #${esc(S.latest.id)} &middot; ${esc(S.latest.status)}</span>`);
     if (S.expires) parts.push(`<span class="pill muted" title="Renews by itself when it runs out">login until ${day(S.expires)}</span>`);
     parts.push(`<span class="pill muted">ping ${S.clock.ping}ms</span>`);
     if (!S.job?.running) parts.push(`<button class="linkish" id="switch">Log in again</button>`);
@@ -331,6 +396,113 @@ function renderWho() {
   $('who').innerHTML = parts.join('');
   const sw = $('switch');
   if (sw) sw.onclick = () => { wantConnect = true; render(); };
+}
+
+function ticketTrip(ticket) {
+  return [ticket.bus, ticket.route].filter(Boolean).join(' · ') || (ticket.departureId ? `Departure #${ticket.departureId}` : `Ticket #${ticket.id}`);
+}
+
+function profilePicture(name, key) {
+  const wrapper = document.createElement('span');
+  wrapper.className = 'avatar';
+  wrapper.setAttribute('aria-hidden', 'true');
+  wrapper.textContent = name.trim().split(/\s+/).slice(0, 2).map(part => Array.from(part)[0] ?? '').join('').toUpperCase() || '?';
+  if (key) {
+    fetch(`/api/ticket/avatar?key=${encodeURIComponent(key)}`, { headers: { 'x-token': TOKEN } })
+      .then(async response => {
+        if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) return;
+        const photo = await response.blob();
+        if (!wrapper.isConnected) return;
+        const url = URL.createObjectURL(photo);
+        const image = document.createElement('img');
+        image.alt = '';
+        image.hidden = true;
+        image.decoding = 'async';
+        image.onload = () => { URL.revokeObjectURL(url); image.hidden = false; };
+        image.onerror = () => { URL.revokeObjectURL(url); image.remove(); };
+        image.src = url;
+        wrapper.append(image);
+      }).catch(() => {}); // initials remain visible when a photo isn't available
+  }
+  return wrapper;
+}
+
+function renderTicket() {
+  const ticket = S.ticket;
+  $('ticketCard').hidden = !ticket;
+  if ($('rosterDialog').open && (!ticket?.canViewRoster || ticket.id !== rosterTicket)) $('rosterDialog').close();
+  if ($('cancelTicketDialog').open && (!ticket?.canCancel || ticket.id !== cancelTarget)) $('cancelTicketDialog').close();
+  if (!ticket) return;
+  const holderKey = JSON.stringify([ticket.holder, ticket.avatar]);
+  if (holderKey !== ticketHolderKey) {
+    ticketHolderKey = holderKey;
+    $('ticketHolder').replaceChildren(profilePicture(ticket.holder, ticket.avatar), ticket.holder);
+  }
+  const isWaiting = ticket.status === 'waiting';
+  const isCancelled = /^cancell?ed$/.test(ticket.status);
+  $('ticketStatus').textContent = isCancelled ? 'Cancelled' : !ticket.active ? 'Previous trip' : isWaiting ? 'Waitlisted' : 'Booked';
+  $('ticketTrip').textContent = ticketTrip(ticket);
+  $('ticketDetails').textContent = [
+    `Ticket #${ticket.id}`,
+    ticket.departureAt ? `${day(ticket.departureAt)} at ${hhmm(ticket.departureAt)}` : null,
+    ticket.stop ? `Stop: ${ticket.stop}` : null,
+  ].filter(Boolean).join(' · ');
+  $('ticketPosition').hidden = ticket.position === null || !(ticket.status === 'booked' || isWaiting && ticket.active);
+  $('positionLabel').textContent = isWaiting ? 'Waitlist position' : 'Seat';
+  $('positionNumber').textContent = ticket.position ?? '';
+  $('ticketLock').hidden = !ticket.active || ticket.canCancel;
+  $('viewPassengers').hidden = !ticket.canViewRoster;
+  $('cancelTicket').hidden = !ticket.canCancel;
+  $('cancelTicket').disabled = S.ticketActionsLocked || cancelBusy;
+  $('confirmCancelTicket').disabled = S.ticketActionsLocked || cancelBusy;
+}
+
+function showTicketMessage(text, error = false) {
+  const message = $('ticketMessage');
+  message.hidden = !text;
+  message.textContent = text;
+  message.classList.toggle('err', error);
+}
+
+function renderRoster(entries) {
+  for (const [status, prefix] of [['booked', 'seated'], ['waiting', 'waiting']]) {
+    const rows = entries.filter(entry => entry.status === status);
+    $(prefix + 'Group').hidden = !rows.length;
+    $(prefix + 'List').replaceChildren(...rows.map(entry => {
+      const row = document.createElement('li');
+      row.classList.toggle('you', entry.isYou);
+      const position = document.createElement('span');
+      const positionPrefix = status === 'booked' ? 'Seat ' : '#';
+      position.textContent = entry.position === null ? '—' : `${positionPrefix}${entry.position}`;
+      const passenger = document.createElement('span');
+      passenger.className = 'roster-person';
+      const name = document.createElement('span');
+      name.textContent = entry.name + (entry.isYou ? ' (you)' : '');
+      passenger.append(profilePicture(entry.name, entry.avatar), name);
+      row.append(position, passenger);
+      return row;
+    }));
+  }
+}
+
+async function loadRoster() {
+  const request = ++rosterRequest;
+  const note = $('rosterNote');
+  renderRoster([]);
+  note.textContent = 'Loading passengers…';
+  note.hidden = false;
+  $('refreshRoster').disabled = true;
+  try {
+    const { entries } = await call(`/api/ticket/roster?id=${encodeURIComponent(rosterTicket)}`);
+    if (request !== rosterRequest || !$('rosterDialog').open) return;
+    renderRoster(entries);
+    note.textContent = entries.length ? '' : 'No passengers listed yet.';
+    note.hidden = !!entries.length;
+  } catch (e) {
+    if (request === rosterRequest && $('rosterDialog').open) note.textContent = e.message;
+  } finally {
+    if (request === rosterRequest) $('refreshRoster').disabled = false;
+  }
 }
 
 const places = () => [...new Set(S.items.flatMap(i => i.name.split(/\s*\+\s*/)))].sort();
@@ -380,7 +552,7 @@ function row(it, locked, order) {
 const PHASES = {
   starting: 'Starting', waiting: 'Waiting', preparing: 'Getting ready', firing: 'Firing', stopping: 'Stopping',
   recovering: 'Waiting for bus site',
-  booked: 'Booked!', already: 'Already booked', dry: 'Dry run OK', failed: 'Failed', stopped: 'Stopped',
+  booked: 'Booked!', already: 'Already booked', dry: 'Dry run OK', failed: 'Failed', stopped: 'Stopped', cancelled: 'Ticket cancelled',
   unconfirmed: 'Check your ticket',
 };
 
@@ -489,6 +661,49 @@ $('refresh').onclick = () => act($('refresh'), async () => apply(await call('/ap
 $('go').onclick = () => act($('go'), async () => apply(await call('/api/start', { ids: sel, dryRun: $('dry').checked })));
 $('stop').onclick = () => act($('stop'), async () => apply(await call('/api/stop', {})));
 $('reset').onclick = () => { dismissed = S.job.id; store.set('dismissed', dismissed); render(); };
+$('refreshTicket').onclick = () => act($('refreshTicket'), async () => {
+  showTicketMessage('');
+  try { apply(await call('/api/refresh', {})); }
+  catch (e) { showTicketMessage(e.message, true); }
+});
+$('viewPassengers').onclick = () => {
+  if (!S.ticket?.canViewRoster) return;
+  rosterTicket = S.ticket.id;
+  $('rosterTrip').textContent = ticketTrip(S.ticket);
+  $('rosterDialog').showModal();
+  loadRoster();
+};
+$('closeRoster').onclick = () => $('rosterDialog').close();
+$('refreshRoster').onclick = loadRoster;
+$('cancelTicket').onclick = () => {
+  if (!S.ticket?.canCancel || S.ticketActionsLocked || cancelBusy) return;
+  cancelTarget = S.ticket.id;
+  $('cancelTicketDetail').textContent = `Ticket #${cancelTarget} · ${ticketTrip(S.ticket)}. This releases your booking.`;
+  showTicketMessage('');
+  $('cancelTicketDialog').showModal();
+};
+$('keepTicket').onclick = () => $('cancelTicketDialog').close();
+$('cancelTicketDialog').addEventListener('cancel', event => { if (cancelBusy) event.preventDefault(); });
+$('confirmCancelTicket').onclick = async () => {
+  if (cancelBusy || cancelTarget !== S.ticket?.id || !S.ticket.canCancel || S.ticketActionsLocked) return;
+  const id = cancelTarget;
+  cancelBusy = true;
+  $('confirmCancelTicket').textContent = 'Cancelling…';
+  $('keepTicket').disabled = true;
+  renderTicket();
+  try {
+    apply(await call('/api/ticket/cancel', { id }));
+    showTicketMessage(`Ticket #${id} cancelled.`);
+  } catch (e) {
+    showTicketMessage(e.message, true);
+  } finally {
+    cancelBusy = false;
+    $('keepTicket').disabled = false;
+    $('confirmCancelTicket').textContent = 'Cancel ticket';
+    $('cancelTicketDialog').close();
+    renderTicket();
+  }
+};
 $('cancelConnect').onclick = () => { wantConnect = false; render(); };
 $('loginBtn').onclick = () => act($('loginBtn'), async () => { wantConnect = false; apply(await call('/api/login', {})); });
 $('saveCookie').onclick = () => act($('saveCookie'), async () => {

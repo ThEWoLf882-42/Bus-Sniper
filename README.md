@@ -50,7 +50,12 @@ increasing pauses, up to 30 seconds between checks unless the site asks it to wa
 longer. It retries the same trip until the departure time, or for up to 30 minutes
 when the departure time is unknown. If a booking request may have gone through,
 the app checks for an existing ticket before retrying. If it cannot confirm the
-outcome, check your ticket on the bus site before starting a new plan.
+outcome, check **Your ticket** before starting a new plan.
+
+The GUI shows your ticket number, assigned seat or waitlist position, and
+departure. Open **Passenger list** to see assigned seats and the waitlist.
+**Cancel ticket** asks for confirmation and is available while the bus site
+allows cancellation for that ticket.
 
 When the login expires (every 7 days) it renews by itself in the background while 42 still
 remembers you; otherwise the login window pops up again, also ~1 minute before a bus opens.

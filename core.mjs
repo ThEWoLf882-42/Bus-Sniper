@@ -123,6 +123,113 @@ export const latestTicket = () => api('GET', '/tickets/latest').then(r => (r.ok 
   return null;
 });
 
+export const ticketStatus = ticket => ticket.cancelled === true ? 'cancelled' : String(ticket.status ?? '').toLowerCase();
+
+// 42 CDN avatars are served through the bus site's authenticated image endpoint.
+export function profileAvatar(value) {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(value);
+    return url.origin === 'https://cdn.intra.42.fr' && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadProfileAvatar(value, login) {
+  const avatar = profileAvatar(value);
+  if (!avatar) return null;
+  const cookie = COOKIE;
+  requirePlanLogin(await authorizedUser(cookie), login);
+
+  const endpoint = new URL(`${API}/avatars`);
+  endpoint.searchParams.set('url', avatar);
+  const maxSize = 2 * 1024 * 1024;
+  try {
+    const response = await fetch(endpoint, {
+      headers: { cookie, accept: 'image/*' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+    const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+    if (!response.ok || !/^image\/(?:jpeg|png|webp|gif|avif)$/.test(type ?? '') || Number(response.headers.get('content-length')) > maxSize) {
+      await response.body?.cancel();
+      return null;
+    }
+    if (!response.body) return null;
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > maxSize) return null;
+      chunks.push(chunk);
+    }
+    return size ? { type, content: Buffer.concat(chunks, size) } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function ticketIsActive(ticket) {
+  return ['booked', 'waiting'].includes(ticketStatus(ticket)) && Date.parse(ticket.departure?.departure_time) > serverNow();
+}
+
+export function ticketCanCancel(ticket, departure = ticket.departure) {
+  return ticketIsActive(ticket) && (ticketStatus(ticket) === 'waiting' || departure?.locked === false);
+}
+
+// Resolve every action through the authenticated account's own current ticket.
+// The client's ID only guards against acting on a different ticket than shown.
+async function ticketForAction(id, login) {
+  const cookie = COOKIE;
+  const auth = await authenticate(cookie);
+  requireAuthenticated(auth);
+  requirePlanLogin(auth.data, login);
+  const r = await request('GET', '/tickets/latest', undefined, cookie);
+  if (siteUnavailable(r)) throw new BusError('Could not verify your ticket. Try refreshing again.');
+  if (![204, 404].includes(r.status) && !r.ok) throw new BusError(`Could not verify your ticket (HTTP ${r.status}).`);
+  const ticket = r.data;
+  if (!r.ok || !Number.isSafeInteger(ticket?.id) || String(ticket.id) !== String(id) || !ticketIsActive(ticket)) {
+    throw new BusError('This ticket is no longer active for your account. Refresh your ticket.');
+  }
+  if (!Number.isSafeInteger(ticket.departure?.id)) throw new BusError('The ticket has no valid departure. Refresh your ticket.');
+  return { cookie, ticket };
+}
+
+export async function loadTicketRoster(id, login) {
+  const { cookie, ticket } = await ticketForAction(id, login);
+  const r = await request('GET', `/tickets/booked/departure/${ticket.departure.id}`, undefined, cookie);
+  if (!r.ok || siteUnavailable(r)) throw new BusError('Could not load the passenger list. Try refreshing the list.');
+  const entries = Array.isArray(r.data) ? r.data : r.data?.data;
+  if (!Array.isArray(entries)) throw new BusError('The bus site did not return a passenger list.');
+  return entries.filter(entry => entry && ['booked', 'waiting'].includes(ticketStatus(entry))).map(entry => ({
+    name: typeof entry.user?.full_name === 'string' ? entry.user.full_name : 'Passenger',
+    avatar: profileAvatar(entry.user?.avatar),
+    position: Number.isSafeInteger(entry.position) ? entry.position : null,
+    status: ticketStatus(entry),
+    isYou: entry.id === ticket.id,
+  })).sort((a, b) => (a.position ?? Infinity) - (b.position ?? Infinity));
+}
+
+export async function cancelTicket(id, login) {
+  const { cookie, ticket } = await ticketForAction(id, login);
+  const departures = await request('GET', '/departure/current', undefined, cookie);
+  if (!departures.ok || siteUnavailable(departures)) throw new BusError('Could not check whether cancellation is open. Refresh your ticket.');
+  const departure = openDeps(departures).find(dep => dep.id === ticket.departure.id);
+  if (!departure || !ticketCanCancel(ticket, departure)) throw new BusError('Cancellation is closed for this departure.');
+  const uncertain = 'Cancellation could not be confirmed. Refresh your ticket before trying again.';
+  let r;
+  try {
+    r = await request('PATCH', `/tickets/${ticket.id}/cancel`, undefined, cookie);
+  } catch (e) {
+    if (!(e instanceof SiteUnavailable)) throw e;
+    throw new BusError(uncertain);
+  }
+  if (siteUnavailable(r)) throw new BusError(uncertain);
+  if (!r.ok) throw new BusError(msgOf(r) || `Cancellation failed (HTTP ${r.status}).`);
+  return { ...ticket, cancelled: true, status: 'cancelled' };
+}
+
 // ---------- data ----------
 
 // Upcoming routes merged with currently listed departures, soonest first.
@@ -474,7 +581,7 @@ async function recoverBooking(route, trip, firstFailure, o) {
 
 export function describeResult(r) {
   if (!r) return 'Nothing to do.';
-  if (r.unconfirmed) return 'Booking not confirmed. Check your ticket on the bus site before trying again.';
+  if (r.unconfirmed) return 'Booking not confirmed. Check your ticket before trying again.';
   if (r.stopped) return 'Stopped.';
   if (r.dry) return `DRY RUN: departure #${r.dep?.id} was bookable at ${rel(r.at)} - a real run would have booked here.`;
   if (r.ok && r.recovered) return r.ticket?.id == null ? 'Booked after the bus site recovered.' : `Booking confirmed after the outage (ticket #${r.ticket.id}).`;

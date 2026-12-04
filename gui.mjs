@@ -5,7 +5,7 @@
 
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import * as bus from './core.mjs';
@@ -19,30 +19,42 @@ bus.useCookieFile(join(HERE, 'cookie.txt'));
 
 let user = null, authError = null, latest = null, items = [];
 let job = null;
-let arming = false, savingCookie = false;
+let arming = false, savingCookie = false, cancellingTicket = false;
+let lastCancellation = null;
+let rosterAvatars = null;
 let loginTask = null, loginText = null, autoLogin = true;
 let ready = false; // first login check done
 
 async function refresh() {
   try {
     bus.reloadCookie();
-    user = await bus.whoami();
+    const authenticated = await bus.whoami();
+    if (user?.login !== authenticated.login) {
+      latest = null;
+      items = [];
+      rosterAvatars = null;
+    }
+    user = authenticated;
     authError = null;
     autoLogin = true; // next time it expires, log in again by itself
   } catch (e) {
     user = null;
     latest = null;
     items = [];
+    rosterAvatars = null;
     if (e instanceof bus.AccessError && job?.running) job.controller.abort(e);
     authError = e instanceof bus.BusError || e instanceof bus.AccessError ? e.message : `Can't reach the bus site (${e.cause?.code ?? e.message})`;
     // logged out (no cookie or it expired): bring up the login once, not in a loop
-    if (e instanceof bus.BusError && autoLogin && !job?.running && !savingCookie && canLogin()) {
+    if (e instanceof bus.BusError && autoLogin && !job?.running && !savingCookie && !cancellingTicket && canLogin()) {
       autoLogin = false;
       startLogin().catch(() => {});
     }
     return;
   }
-  [latest, items] = await Promise.all([bus.latestTicket(), bus.loadItems()]);
+  const [ticket, departures] = await Promise.allSettled([bus.latestTicket(), bus.loadItems()]);
+  if (ticket.status === 'fulfilled') latest = ticket.value;
+  if (departures.status === 'rejected') throw departures.reason;
+  items = departures.value;
 }
 
 // One login at a time; a booking job that needs one joins the running one.
@@ -78,13 +90,50 @@ const view = it => {
   };
 };
 
+function visibleTicket() {
+  if (!user) return null;
+  const cancelled = lastCancellation?.login === user.login ? lastCancellation.ticket : null;
+  return cancelled && (!latest || latest.id === cancelled.id) ? cancelled : latest;
+}
+
+const avatarKey = url => url ? createHash('sha256').update(url).digest('base64url') : null;
+
+function ticketView() {
+  const ticket = visibleTicket();
+  if (!Number.isSafeInteger(ticket?.id)) return null;
+  const departureId = ticket.departure?.id;
+  const item = items.find(it => it.dep?.id === departureId);
+  const route = item?.route ?? ticket.departure?.route;
+  const dep = item?.dep ?? ticket.departure;
+  const status = bus.ticketStatus(ticket);
+  const active = bus.ticketIsActive(ticket);
+  return {
+    id: ticket.id,
+    departureId,
+    status,
+    active,
+    holder: typeof ticket.user?.full_name === 'string' ? ticket.user.full_name : user.login,
+    avatar: avatarKey(bus.profileAvatar(ticket.user?.avatar)),
+    position: Number.isSafeInteger(ticket.position) ? ticket.position : null,
+    departureAt: Date.parse(ticket.departure?.departure_time) || null,
+    route: route?.name ?? null,
+    bus: route?.bus?.name ?? null,
+    stop: ticket.parada?.name ?? null,
+    canViewRoster: active && Number.isSafeInteger(departureId),
+    canCancel: active && bus.ticketCanCancel(ticket, dep),
+  };
+}
+
+const ticketActionsLocked = () => !!(job?.running || arming || savingCookie || cancellingTicket || loginTask);
+
 const state = () => ({
   ready,
   user: user && { login: user.login },
   authError,
   expires: user && Number.isFinite(bus.sessionExpiry()) ? bus.sessionExpiry() : null,
   login: { busy: !!loginTask, text: loginText, browser: canLogin() ? findBrowser().name : null },
-  latest: latest?.status ? { id: latest.id, status: latest.status } : null,
+  ticket: ticketView(),
+  ticketActionsLocked: ticketActionsLocked(),
   items: items.map(view),
   serverNow: bus.serverNow(),
   tz: new Date().getTimezoneOffset(), // so the page shows the same times as the console
@@ -126,6 +175,7 @@ function startJob(ids, dryRun) {
         onPhase: (phase, opensAt, route) => Object.assign(j, { phase, opensAt, current: route.id }),
         relogin: canLogin() ? deadline => startLogin({ deadline }) : undefined,
       });
+      j.departureId = r?.dep?.id ?? null;
       j.result = { ok: !!r?.ok, already: !!r?.already, dry: !!r?.dry, text: bus.describeResult(r) };
       j.phase = r?.unconfirmed ? 'unconfirmed' : r?.stopped ? 'stopped' : r?.dry ? 'dry' : r?.ok ? 'booked' : r?.already ? 'already' : 'failed';
     } catch (e) {
@@ -168,12 +218,12 @@ const server = http.createServer(async (req, res) => {
         await refresh();
         return send(200, state());
       case 'POST /api/login':
-        if (job?.running || arming || savingCookie) return send(409, { error: 'Wait for the current action to finish before changing the login.' });
+        if (job?.running || arming || savingCookie || cancellingTicket) return send(409, { error: 'Wait for the current action to finish before changing the login.' });
         if (!canLogin()) return send(400, { error: 'No login window available (needs Chrome, Edge, Brave or Firefox, and Node 22+). Paste the cookie instead.' });
         startLogin().catch(() => {});
         return send(200, state());
       case 'POST /api/cookie':
-        if (job?.running || arming || loginTask || savingCookie) return send(409, { error: 'Wait for the current action to finish before changing the login.' });
+        if (ticketActionsLocked()) return send(409, { error: 'Wait for the current action to finish before changing the login.' });
         savingCookie = true;
         try {
           await bus.saveCookie(body.cookie);
@@ -185,7 +235,7 @@ const server = http.createServer(async (req, res) => {
         }
       case 'POST /api/start':
         if (job?.running || arming) return send(409, { error: 'A plan is already starting or running.' });
-        if (loginTask || savingCookie) return send(409, { error: 'Wait for login to finish before arming.' });
+        if (loginTask || savingCookie || cancellingTicket) return send(409, { error: 'Wait for the current action to finish before arming.' });
         arming = true;
         try {
           await refresh();
@@ -201,6 +251,73 @@ const server = http.createServer(async (req, res) => {
           job.phase = 'stopping';
         }
         return send(200, state());
+      case 'GET /api/ticket/roster': {
+        if (!user) return send(401, { error: 'Log in to see the passenger list.' });
+        const id = url.searchParams.get('id');
+        const login = user.login;
+        const entries = await bus.loadTicketRoster(id, login);
+        if (user?.login !== login || String(visibleTicket()?.id) !== id) {
+          return send(409, { error: 'Your ticket changed. Open the passenger list again.' });
+        }
+        const photos = new Map();
+        const list = entries.map(entry => {
+          const key = avatarKey(entry.avatar);
+          if (key) photos.set(key, entry.avatar);
+          return { ...entry, avatar: key };
+        });
+        rosterAvatars = { login, id, photos };
+        return send(200, { entries: list });
+      }
+      case 'GET /api/ticket/avatar': {
+        const login = user?.login;
+        const ticket = visibleTicket();
+        const key = url.searchParams.get('key');
+        if (!login || !ticket || !key) return send(204, '');
+
+        const own = bus.profileAvatar(ticket.user?.avatar);
+        let imageUrl = key === avatarKey(own) ? own : null;
+        if (!imageUrl && rosterAvatars?.login === login && rosterAvatars.id === String(ticket.id) && bus.ticketIsActive(ticket)) {
+          imageUrl = rosterAvatars.photos.get(key);
+        }
+        if (!imageUrl) return send(204, '');
+        const image = await bus.loadProfileAvatar(imageUrl, login);
+        if (!image || login !== user?.login || ticket.id !== visibleTicket()?.id) return send(204, '');
+        res.setHeader('x-content-type-options', 'nosniff');
+        return send(200, image.content, image.type);
+      }
+      case 'POST /api/ticket/cancel': {
+        if (!user) return send(401, { error: 'Log in to cancel your ticket.' });
+        if (ticketActionsLocked()) return send(409, { error: 'Wait for the current action to finish before cancelling.' });
+        const current = ticketView();
+        if (!current?.canCancel || String(current.id) !== String(body.id)) {
+          return send(409, { error: 'This ticket changed or can no longer be cancelled. Refresh your ticket.' });
+        }
+        const login = user.login;
+        cancellingTicket = true;
+        try {
+          let ticket, failure;
+          try {
+            ticket = await bus.cancelTicket(body.id, login);
+          } catch (e) {
+            failure = e;
+          }
+          await refresh().catch(() => {});
+          if (!ticket) {
+            if (user?.login !== login || latest?.id !== current.id || !/^cancell?ed$/.test(bus.ticketStatus(latest))) throw failure;
+            ticket = latest;
+          }
+          // A successful mutation remains confirmed if refresh returned an old
+          // or empty snapshot of the same ticket.
+          lastCancellation = { ticket, login };
+          if (job?.phase === 'booked' && job.login === login && job.departureId === ticket.departure.id) {
+            job.phase = 'cancelled';
+            job.result = { ok: false, text: `Ticket #${ticket.id} cancelled.` };
+          }
+        } finally {
+          cancellingTicket = false;
+        }
+        return send(200, state());
+      }
       default:
         return send(404, { error: 'not found' });
     }
@@ -240,4 +357,4 @@ server.listen(PORT, '127.0.0.1', async () => {
 });
 
 // keep the list fresh while idle (opening times roll over, seats fill up)
-setInterval(() => { if (!job?.running) refresh().catch(() => {}); }, 60_000);
+setInterval(() => { if (!job?.running && !cancellingTicket) refresh().catch(() => {}); }, 60_000);
