@@ -4,8 +4,10 @@
 // your 42 login, so later renewals can usually run invisibly.
 // Works with Chrome-family browsers and Firefox. Needs Node 22+ (WebSocket).
 
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFileSync, execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { open, realpath } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
@@ -165,7 +167,7 @@ export async function relogin({ interactive = true, deadline = Infinity, log = (
     try {
       return await browserLogin({ silent: true, timeout: Math.min(25_000, left()), log, signal });
     } catch (e) {
-      if (signal?.aborted || e instanceof AccessError) throw e;
+      if (signal?.aborted || e instanceof AccessError || e instanceof FirefoxProfileBusy) throw e;
       log(`quiet renewal didn't work (${e.message})`);
     }
   }
@@ -182,9 +184,9 @@ export async function browserLogin({ silent = false, timeout, log = () => {}, si
   const note = browser.note ? ` (${browser.note}, using ${browser.name})` : '';
   log(silent ? `renewing login in the background${note}` : `opened the login window in ${browser.name}${note} - log in with 42 there, it closes by itself when you're done`);
 
-  const b = await launchBrowser(browser, { headless: silent, url: LOGIN_URL });
+  const end = Date.now() + timeout;
+  const b = await launchBrowser(browser, { headless: silent, url: LOGIN_URL, deadline: end, signal });
   try {
-    const end = Date.now() + timeout;
     let tried = '';
     while (Date.now() < end) {
       if (signal?.aborted) throw new BusError('login cancelled');
@@ -213,9 +215,60 @@ export async function browserLogin({ silent = false, timeout, log = () => {}, si
 const profileDir = browser => join(HERE, '.login', browser.name.toLowerCase().replace(/\W+/g, '-'));
 const OK_MARK = 'logged-in-once'; // quiet renewal is only worth trying after a real login
 
-export async function launchBrowser(browser, { headless, url }) {
+class FirefoxProfileBusy extends BusError {
+  constructor() {
+    super('Another Bus Sniper login is using Firefox. Finish or close that login, then try again.');
+  }
+}
+
+// This named pipe prevents two Bus Sniper processes from starting Firefox
+// against the same profile. Windows releases it if Node exits or crashes.
+async function reserveFirefoxProfile(profile) {
+  const path = (await realpath(profile)).toLowerCase();
+  const id = createHash('sha256').update(path).digest('hex');
+  const guard = createServer(socket => socket.destroy());
+  await new Promise((resolve, reject) => {
+    guard.once('error', e => reject(e.code === 'EADDRINUSE' ? new FirefoxProfileBusy() : e));
+    guard.listen(`\\\\.\\pipe\\bus-sniper-firefox-${id}`, resolve);
+  });
+  return () => new Promise(resolve => guard.close(resolve));
+}
+
+async function waitForFirefoxProfile(profile, deadline, signal) {
+  // On Windows Firefox opens parent.lock exclusively. The file itself can
+  // remain after exit, so check whether it is in use without changing it.
+  for (;;) {
+    signal?.throwIfAborted();
+    try {
+      const lock = await open(join(profile, 'parent.lock'), 'r');
+      await lock.close();
+      return;
+    } catch (e) {
+      if (e.code === 'ENOENT') return;
+      if (e.code !== 'EBUSY') throw e;
+      if (Date.now() >= deadline) throw new FirefoxProfileBusy();
+    }
+    await sleep(150);
+  }
+}
+
+export async function launchBrowser(browser, { headless, url, deadline = Infinity, signal }) {
   const profile = profileDir(browser);
   mkdirSync(profile, { recursive: true });
+  const windowsFirefox = browser.kind === 'firefox' && process.platform === 'win32';
+  const release = windowsFirefox ? await reserveFirefoxProfile(profile) : async () => {};
+  try {
+    if (windowsFirefox) await waitForFirefoxProfile(profile, Math.min(deadline, Date.now() + 2500), signal);
+    signal?.throwIfAborted();
+    if (Date.now() >= deadline) throw new BusError('no time left to log in');
+    return await startBrowser(browser, { profile, headless, url, deadline, signal, release });
+  } catch (e) {
+    await release();
+    throw e;
+  }
+}
+
+async function startBrowser(browser, { profile, headless, url, deadline, signal, release }) {
   const port = await freePort();
   const driver = browser.kind === 'firefox' ? firefox : chromium;
   // Some launchers (Edge, Chrome on first run) hand off to another process and
@@ -224,20 +277,47 @@ export async function launchBrowser(browser, { headless, url }) {
   const proc = spawn(browser.exe, driver.args({ profile, port, headless, url }), { stdio: 'ignore' });
   let failed = null;
   proc.on('error', e => (failed = e));
+  let closed = false;
+  const exited = new Promise(resolve => proc.once('close', () => { closed = true; resolve(); }));
+  const stopProcess = async () => {
+    if (closed || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+    if (browser.kind === 'firefox' && process.platform === 'win32') {
+      // This is the launcher for the isolated window we just spawned. Include
+      // its child browser if graceful shutdown did not finish.
+      await new Promise(resolve => execFile('taskkill', ['/PID', String(proc.pid), '/T', '/F'],
+        { timeout: 2500, windowsHide: true }, () => resolve()));
+    } else proc.kill();
+    await settleWithin(exited, 1500);
+  };
   let conn;
   try {
-    conn = await driver.connect(port, url, () => failed);
+    conn = await driver.connect(port, url, () => {
+      if (signal?.aborted) return new BusError('login cancelled');
+      if (Date.now() >= deadline) return new BusError('login timed out');
+      if (failed) return failed;
+      if (browser.kind === 'firefox' && closed) return new BusError('the login browser closed during startup');
+      return null;
+    });
   } catch (e) {
-    proc.kill();
+    await stopProcess();
     throw new BusError(`could not start ${browser.name} (${failed?.message ?? e.message})`);
   }
+  let closing;
   return {
     isOpen: () => driver.isOpen(conn).catch(() => false),
     cookies: () => driver.cookies(conn),
-    async close() {
-      await Promise.race([driver.quit(conn).catch(() => {}), sleep(3000)]);
-      conn.close();
-      proc.kill();
+    close() {
+      closing ??= (async () => {
+        try {
+          const quit = driver.quit(conn).catch(() => {});
+          await settleWithin(browser.kind === 'firefox' ? exited : quit, 4000);
+          conn.close();
+          await stopProcess();
+        } finally {
+          await release();
+        }
+      })();
+      return closing;
     },
   };
 }
@@ -274,18 +354,24 @@ const FIREFOX_PREFS = [
 const firefox = {
   args({ profile, port, headless, url }) {
     writeFileSync(join(profile, 'user.js'), `${FIREFOX_PREFS}\n`);
-    return ['-profile', profile, '-no-remote', '-new-instance', '--remote-debugging-port', String(port),
+    return ['-profile', profile, '-no-remote', '-new-instance', ...(process.platform === 'win32' ? ['-wait-for-browser'] : []),
+      '--remote-debugging-port', String(port),
       ...(headless ? ['-headless'] : ['-width', '520', '-height', '800']), url];
   },
   async connect(port, url, failed) {
     const conn = await retry(() => rpc(`ws://127.0.0.1:${port}/session`), 30_000, failed);
-    await conn.send('session.new', { capabilities: {} });
-    const { contexts } = await conn.send('browsingContext.getTree', {});
-    const top = contexts?.[0];
-    if (top && !top.url.startsWith(ORIGIN) && top.url.startsWith('about:')) {
-      await conn.send('browsingContext.navigate', { context: top.context, url, wait: 'none' });
+    try {
+      await conn.send('session.new', { capabilities: {} });
+      const { contexts } = await conn.send('browsingContext.getTree', {});
+      const top = contexts?.[0];
+      if (top && !top.url.startsWith(ORIGIN) && top.url.startsWith('about:')) {
+        await conn.send('browsingContext.navigate', { context: top.context, url, wait: 'none' });
+      }
+      return conn;
+    } catch (e) {
+      conn.close();
+      throw e;
     }
-    return conn;
   },
   isOpen: async conn => (await conn.send('browsingContext.getTree', {})).contexts.length > 0,
   cookies: async conn => (await conn.send('storage.getCookies', {})).cookies.map(c => ({ ...c, value: c.value?.value ?? '' })),
@@ -298,9 +384,21 @@ function rpc(url) {
     const ws = new WebSocket(url);
     const pending = new Map();
     let seq = 0;
-    ws.onerror = () => reject(new Error('connection refused'));
+    const connected = setTimeout(() => {
+      reject(new Error('browser connection timed out'));
+      ws.close();
+    }, 4000);
+    ws.onerror = () => {
+      clearTimeout(connected);
+      reject(new Error('connection refused'));
+    };
     ws.onclose = () => {
-      for (const p of pending.values()) p.reject(new Error('browser closed'));
+      clearTimeout(connected);
+      reject(new Error('browser closed'));
+      for (const p of pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error('browser closed'));
+      }
       pending.clear();
     };
     ws.onmessage = e => {
@@ -308,27 +406,38 @@ function rpc(url) {
       const p = pending.get(m.id);
       if (!p) return;
       pending.delete(m.id);
+      clearTimeout(p.timer);
       if (m.error) p.reject(new Error(m.message ?? m.error.message ?? String(m.error)));
       else p.resolve(m.result);
     };
-    ws.onopen = () => resolve({
-      send: (method, params = {}) => new Promise((res, rej) => {
-        const id = ++seq;
-        pending.set(id, { resolve: res, reject: rej });
-        ws.send(JSON.stringify({ id, method, params }));
-      }),
-      close: () => ws.close(),
-    });
+    ws.onopen = () => {
+      clearTimeout(connected);
+      resolve({
+        send: (method, params = {}) => new Promise((res, rej) => {
+          if (ws.readyState !== WebSocket.OPEN) return rej(new Error('browser closed'));
+          const id = ++seq;
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            rej(new Error('login browser stopped responding'));
+          }, 5000);
+          pending.set(id, { resolve: res, reject: rej, timer });
+          ws.send(JSON.stringify({ id, method, params }));
+        }),
+        close: () => ws.close(),
+      });
+    };
   });
 }
 
 async function retry(fn, ms, failed) {
   const end = Date.now() + ms;
   for (;;) {
+    const error = failed();
+    if (error) throw error;
     try {
       return await fn();
     } catch (e) {
-      if (failed() || Date.now() > end) throw e;
+      if (Date.now() > end) throw e;
     }
     await sleep(250);
   }
@@ -344,3 +453,12 @@ function freePort() {
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function settleWithin(promise, ms) {
+  let timer;
+  try {
+    await Promise.race([promise, new Promise(resolve => { timer = setTimeout(resolve, ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
