@@ -15,7 +15,8 @@ const BURST_AFTER = 300;   // ...until this long after it
 const BURST_INFLIGHT = 8;
 const PREP_LEAD = 75_000;  // re-check login + sync clock this long before opening
 const BOOKING_READ_TIMEOUT = 2500;
-const RECOVERY_DELAYS = [750, 1500, 2500, 4000, 5000];
+const RECOVERY_INTERVAL = 250;
+const AMBIGUOUS_WRITE_PAUSE = 750;
 const CLOCK_SYNC_LEAD = 3000;
 const RATE_LIMIT_DELAY = 30_000;
 const UNKNOWN_DEPARTURE_WINDOW = 30 * 60_000;
@@ -556,19 +557,18 @@ async function recoverBooking(route, trip, firstFailure, o) {
   let { uncertain = false, shots = 0 } = firstFailure;
   let lastProbeAt = firstFailure.readStartedAt ?? Date.now();
   let waitUntilAllowed = Date.now() + (firstFailure.retryAfter ?? 0);
+  let verifyAbsenceAt = uncertain ? Date.now() + AMBIGUOUS_WRITE_PAUSE : 0;
   let deadline = recoveryDeadline(route, trip);
-  let attempts = 0;
   const unconfirmed = { ok: false, fatal: true, unconfirmed: true };
   o.onPhase?.('recovering', null, route);
   o.log(`[${label(route)}] Bus site unavailable. Waiting to retry until ${clock(deadline)}.`);
 
   try {
     while (!signal?.aborted && serverNow() < deadline) {
-      const interval = RECOVERY_DELAYS[Math.min(attempts++, RECOVERY_DELAYS.length - 1)];
       // A timed-out read already used some or all of its retry interval.
       // A server-directed wait is still measured from the failed response.
       const now = Date.now();
-      const delay = Math.max(lastProbeAt + interval - now, waitUntilAllowed - now, trip.retryFrom - serverNow());
+      const delay = Math.max(lastProbeAt + RECOVERY_INTERVAL - now, waitUntilAllowed - now, trip.retryFrom - serverNow());
       if (delay > 0) await sleep(Math.min(deadline - serverNow(), delay), signal);
       if (serverNow() >= deadline) break;
       lastProbeAt = Date.now();
@@ -581,6 +581,9 @@ async function recoverBooking(route, trip, firstFailure, o) {
           const ticket = await checkSubmittedTicket(trip.dep, cookie, signal);
           if (ticket === null) continue;
           if (ticket) return { ok: true, recovered: true, ticket, dep: trip.dep, shots };
+          // A positive match can confirm immediately. Check again after the
+          // original write has had time to settle before acting on absence.
+          if (lastProbeAt < verifyAbsenceAt) continue;
         }
 
         const dep = await findDeparture(route, { id: trip.dep?.id, login: o.login, cookie, signal });
@@ -593,7 +596,8 @@ async function recoverBooking(route, trip, firstFailure, o) {
         if (result.message) o.log(`[${label(route)}] ${result.message}`);
         if (result.outage) {
           uncertain = result.uncertain;
-          lastProbeAt = Date.now(); // keep a full pause after an ambiguous write
+          lastProbeAt = Date.now();
+          verifyAbsenceAt = lastProbeAt + AMBIGUOUS_WRITE_PAUSE;
           waitUntilAllowed = lastProbeAt + (result.retryAfter ?? 0);
         } else if (!result.retry) {
           return { ...result, recovered: result.ok, shots };
@@ -677,7 +681,8 @@ const siteUnavailable = r => r.status === 408 || r.status >= 500 ||
 
 function checkReadAvailability(response, label) {
   if (response.status === 429) {
-    throw new SiteUnavailable(`${label} was rate limited.`, { ...response, retryAfter: Math.max(response.retryAfter, RATE_LIMIT_DELAY) });
+    const retryAfter = response.retryAfter > 0 ? response.retryAfter : RATE_LIMIT_DELAY;
+    throw new SiteUnavailable(`${label} was rate limited.`, { t0: response.t0, retryAfter });
   }
   if (siteUnavailable(response)) throw new SiteUnavailable(`${label} returned HTTP ${response.status}.`, response);
 }

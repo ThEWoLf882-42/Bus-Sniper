@@ -46,11 +46,11 @@ and departure. For scheduled trips, the app can look up the departure ahead of
 time and sends the booking request once bookings open. If you press **Stop**
 after the booking request was sent, the app waits for the reply.
 
-If the site is down at booking time, the plan stays armed. The first recovery
-check starts within about a second of a quick failure. A slow check counts toward
-its retry interval. The app checks at most once per interval, backing off to about
-five seconds during a longer outage. It waits longer when the site requests it
-or limits traffic.
+If the site is down at booking time, the plan stays armed and starts recovery
+checks every 250 ms while the site responds quickly. If a check takes longer,
+the next one starts as soon as it finishes. The interval stays the same during
+long outages. The app honors the site's `Retry-After` and uses a longer pause
+when the site rate-limits a check without giving a wait time.
 It retries the same trip until the departure time, or for up to 30 minutes
 when the departure time is unknown. If a booking request may have gone through,
 the app checks for an existing ticket before retrying. If it cannot confirm the

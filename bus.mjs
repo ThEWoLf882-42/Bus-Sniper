@@ -31,7 +31,7 @@ Options
       --interval <ms>    gap between requests, except during the 5ms burst
                          from just before to 300ms after opening (default 40)
       --duration <s>     normal attempts after opening (default 15 seconds)
-                         site outages use slower retries until departure
+                         outage checks continue until departure and respect site rate limits
       --cookie-file <p>  cookie file (default: cookie.txt next to this script)
 
 Login: when you're not logged in (or the login expired) a Chrome/Edge/Brave/
