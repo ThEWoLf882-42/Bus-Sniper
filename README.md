@@ -45,6 +45,8 @@ Arming uses the displayed selection, then the booking engine checks the account
 and departure. For scheduled trips, the app can look up the departure ahead of
 time and sends the booking request once bookings open. If you press **Stop**
 after the booking request was sent, the app waits for the reply.
+The log shows how long the first request took to send after the departure was
+ready, and how long the site took to respond.
 
 If the site is down at booking time, the plan stays armed and starts recovery
 checks every 250 ms while the site responds quickly. If a check takes longer,

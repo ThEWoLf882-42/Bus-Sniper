@@ -347,9 +347,10 @@ async function attemptRoute(route, trip, o) {
   signal?.throwIfAborted();
   if (dep) trip.dep = dep;
   if (dep && (trip.scheduled === null || trip.scheduled <= serverNow() || (!o.departures?.has(route.id) && isOpen(route, dep)))) {
-    log(`[${name}] booking is open - firing now`);
     trip.scheduled = null;
     trip.retryFrom = serverNow();
+    markDepartureReady(trip);
+    log(`[${name}] booking is open - firing now`);
     phase('firing', trip.retryFrom);
     return rush(route, trip, o);
   }
@@ -408,6 +409,7 @@ async function attemptRoute(route, trip, o) {
   // The armed snapshot identifies the trip, but only a live lookup can make
   // it eligible for a booking request.
   trip.published = !!dep;
+  if (dep) markDepartureReady(trip);
   phase('firing', opensAt);
   log(`Ready for booking at ${clock(opensAt)}${dep ? ` (departure #${dep.id})` : '; waiting for the departure to appear'}.`);
   return rush(route, trip, o);
@@ -449,7 +451,7 @@ function rush(route, trip, o) {
         const authorizedAt = serverNow();
         if (o.signal?.aborted || authorizedAt < opensAt || authorizedAt >= deadline) return;
         if (!o.dryRun) shots++;
-        const result = await bookDeparture(trip.dep, cookie, opensAt, o.dryRun);
+        const result = await bookDeparture(trip, cookie, o);
         if (result.message) say(result.at, result.message);
         if (!result.retry) finish(result);
       } finally {
@@ -461,6 +463,7 @@ function rush(route, trip, o) {
       if (finished || published || !found) return;
       trip.dep = found;
       published = true;
+      markDepartureReady(trip);
       lookupController.abort();
       say(serverNow() - opensAt, `departure #${found.id} appeared`);
       inflight++;
@@ -503,15 +506,27 @@ function rush(route, trip, o) {
   });
 }
 
-async function bookDeparture(dep, cookie, opensAt, dryRun) {
+function markDepartureReady(trip) {
+  // Use a monotonic clock for local latency, anchored no earlier than opening.
+  trip.readyAt = performance.now() + Math.max(0, trip.retryFrom - serverNow());
+}
+
+async function bookDeparture(trip, cookie, { dryRun, log }) {
+  const { dep, retryFrom: opensAt } = trip;
   if (dryRun) return { ok: true, dry: true, dep, at: serverNow() - opensAt };
+  const startedAt = performance.now();
+  const first = !trip.sentFirstRequest;
+  trip.sentFirstRequest = true;
+  const readyToSend = Math.max(0, Math.round(startedAt - trip.readyAt));
   let r;
   try {
     r = await request('POST', '/tickets/book', { departure_id: dep.id, to_campus: false }, cookie);
   } catch (e) {
     if (!(e instanceof SiteUnavailable)) throw e;
+    if (first) log(`First booking request sent ${readyToSend}ms after the departure was ready. No usable reply after ${Math.round(performance.now() - startedAt)}ms.`);
     return { outage: true, uncertain: true, retryAfter: e.retryAfter };
   }
+  if (first) log(`First booking request sent ${readyToSend}ms after the departure was ready. Site responded in ${Math.max(0, r.t1 - r.t0)}ms (HTTP ${r.status}).`);
   const at = r.t1 + clockOffset - opensAt;
   if (siteUnavailable(r)) return { outage: true, uncertain: true, retryAfter: r.retryAfter };
   if (r.ok) return { ok: true, at, dep };
@@ -591,8 +606,9 @@ async function recoverBooking(route, trip, firstFailure, o) {
         trip.dep = dep;
         deadline = recoveryDeadline(route, trip);
         if (serverNow() >= deadline || signal?.aborted) break;
+        markDepartureReady(trip);
         if (!o.dryRun) shots++;
-        const result = await bookDeparture(dep, cookie, trip.retryFrom, o.dryRun);
+        const result = await bookDeparture(trip, cookie, o);
         if (result.message) o.log(`[${label(route)}] ${result.message}`);
         if (result.outage) {
           uncertain = result.uncertain;

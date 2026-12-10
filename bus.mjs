@@ -83,7 +83,7 @@ async function main() {
     dryRun: opt.dryRun,
     log,
     tick: opensAt => tty && process.stdout.write(`\r\x1b[K  opens in ${bus.dur(opensAt - bus.serverNow())}`),
-    relogin: canLogin() ? deadline => logIn(deadline) : undefined,
+    relogin: logIn,
   });
   log(`\n${bus.describeResult(r)}`);
   if ((r.ok && !r.dry) || r.already) {
