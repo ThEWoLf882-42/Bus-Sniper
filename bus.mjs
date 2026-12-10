@@ -27,7 +27,7 @@ Options
       --login            open the 42 login window and save the session
       --12h              show times as 9:00 PM instead of 21:00
       --dry-run          do everything except send the booking request
-      --early <ms>       start firing this many ms before opening (default: auto)
+      --early <ms>       start looking for the departure before opening (default: auto)
       --interval <ms>    gap between requests, except during the 5ms burst
                          from just before to 300ms after opening (default 40)
       --duration <s>     normal attempts after opening (default 15 seconds)
@@ -63,13 +63,9 @@ async function main() {
   }
   console.log(`Logged in as ${me?.login ?? '?'}`);
   if (opt.login) return;
-  await bus.syncClock(12);
-
-  const latest = await bus.latestTicket();
-  if (latest?.status) console.log(`Your latest ticket: #${latest.id} ${latest.status}`);
-
-  const items = await bus.loadItems();
+  const [items, latest] = await Promise.all([bus.loadItems(), opt.list ? bus.latestTicket() : null]);
   if (!items.length) throw new bus.BusError('No buses found.');
+  if (latest?.status) console.log(`Your latest ticket: #${latest.id} ${latest.status}`);
   if (opt.list) return printMenu(items);
 
   const targets = opt.routes.length ? [...new Set(opt.routes.map(q => matchRoute(items, q)))] : await pickInteractive(items);

@@ -19,7 +19,7 @@ bus.useCookieFile(join(HERE, 'cookie.txt'));
 
 let user = null, authError = null, latest = null, items = [];
 let job = null;
-let arming = false, savingCookie = false, cancellingTicket = false;
+let savingCookie = false, cancellingTicket = false;
 let lastCancellation = null;
 let rosterAvatars = null;
 let loginTask = null, loginText = null, autoLogin = true;
@@ -124,7 +124,7 @@ function ticketView() {
   };
 }
 
-const ticketActionsLocked = () => !!(job?.running || arming || savingCookie || cancellingTicket || loginTask);
+const ticketActionsLocked = () => !!(job?.running || savingCookie || cancellingTicket || loginTask);
 
 const state = () => ({
   ready,
@@ -164,7 +164,6 @@ function startJob(ids, dryRun) {
   const release = bus.keepAwake();
   (async () => {
     try {
-      log(await bus.syncClock(12, controller.signal));
       const r = await bus.runPlan(routes, {
         login: j.login,
         armedAt,
@@ -177,7 +176,8 @@ function startJob(ids, dryRun) {
       });
       j.departureId = r?.dep?.id ?? null;
       j.result = { ok: !!r?.ok, already: !!r?.already, dry: !!r?.dry, text: bus.describeResult(r) };
-      j.phase = r?.unconfirmed ? 'unconfirmed' : r?.stopped ? 'stopped' : r?.dry ? 'dry' : r?.ok ? 'booked' : r?.already ? 'already' : 'failed';
+      const waitlisted = r?.ticket && bus.ticketStatus(r.ticket) === 'waiting';
+      j.phase = r?.unconfirmed ? 'unconfirmed' : r?.stopped ? 'stopped' : r?.dry ? 'dry' : waitlisted ? 'waitlisted' : r?.ok ? 'booked' : r?.already ? 'already' : 'failed';
     } catch (e) {
       const stopped = controller.signal.aborted && !(controller.signal.reason instanceof bus.AccessError);
       j.result = { ok: false, text: stopped ? 'Stopped.' : `Error: ${e.message}` };
@@ -218,7 +218,7 @@ const server = http.createServer(async (req, res) => {
         await refresh();
         return send(200, state());
       case 'POST /api/login':
-        if (job?.running || arming || savingCookie || cancellingTicket) return send(409, { error: 'Wait for the current action to finish before changing the login.' });
+        if (job?.running || savingCookie || cancellingTicket) return send(409, { error: 'Wait for the current action to finish before changing the login.' });
         if (!canLogin()) return send(400, { error: 'No login window available (needs Chrome, Edge, Brave or Firefox, and Node 22+). Paste the cookie instead.' });
         startLogin().catch(() => {});
         return send(200, state());
@@ -234,17 +234,15 @@ const server = http.createServer(async (req, res) => {
           savingCookie = false;
         }
       case 'POST /api/start':
-        if (job?.running || arming) return send(409, { error: 'A plan is already starting or running.' });
+        if (job?.running) return send(409, { error: 'A plan is already starting or running.' });
         if (loginTask || savingCookie || cancellingTicket) return send(409, { error: 'Wait for the current action to finish before arming.' });
-        arming = true;
-        try {
-          await refresh();
-          if (!user) return send(400, { error: authError ?? 'Not logged in.' });
-          startJob(body.ids, !!body.dryRun);
-          return send(200, state());
-        } finally {
-          arming = false;
-        }
+        if (!user) return send(400, { error: authError ?? 'Not logged in.' });
+        // Use the displayed plan. The engine checks the current account and
+        // exact departure before it tries to book it.
+        bus.checkAccessConfiguration();
+        bus.reloadCookie();
+        startJob(body.ids, !!body.dryRun);
+        return send(200, state());
       case 'POST /api/stop':
         if (job?.running) {
           job.controller.abort();
@@ -309,7 +307,7 @@ const server = http.createServer(async (req, res) => {
           // A successful mutation remains confirmed if refresh returned an old
           // or empty snapshot of the same ticket.
           lastCancellation = { ticket, login };
-          if (job?.phase === 'booked' && job.login === login && job.departureId === ticket.departure.id) {
+          if (job && (job.phase === 'booked' || job.phase === 'waitlisted') && job.login === login && job.departureId === ticket.departure.id) {
             job.phase = 'cancelled';
             job.result = { ok: false, text: `Ticket #${ticket.id} cancelled.` };
           }

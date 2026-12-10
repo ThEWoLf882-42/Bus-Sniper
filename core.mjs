@@ -14,15 +14,19 @@ const BURST_BEFORE = 20;   // ...starting this long (+ one-way latency) before i
 const BURST_AFTER = 300;   // ...until this long after it
 const BURST_INFLIGHT = 8;
 const PREP_LEAD = 75_000;  // re-check login + sync clock this long before opening
-const RECOVERY_DELAYS = [2_000, 4_000, 8_000, 15_000, 30_000];
+const BOOKING_READ_TIMEOUT = 2500;
+const RECOVERY_DELAYS = [750, 1500, 2500, 4000, 5000];
+const CLOCK_SYNC_LEAD = 3000;
+const RATE_LIMIT_DELAY = 30_000;
 const UNKNOWN_DEPARTURE_WINDOW = 30 * 60_000;
 export const DEFAULTS = { early: null, interval: 40, duration: 15, dryRun: false };
 
 export class BusError extends Error {}
 class SiteUnavailable extends Error {
-  constructor(message, { cause, retryAfter = 0 } = {}) {
+  constructor(message, { cause, retryAfter = 0, t0 } = {}) {
     super(message, { cause });
     this.retryAfter = retryAfter;
+    this.readStartedAt = t0;
   }
 }
 
@@ -113,7 +117,7 @@ export async function whoami() {
 }
 
 function requireAuthenticated(r) {
-  if (siteUnavailable(r)) throw new SiteUnavailable(`Login check returned HTTP ${r.status}.`, r);
+  checkReadAvailability(r, 'Login check');
   if (r.status === 401) throw new BusError('Not logged in: the cookie is missing or expired.');
   if (!r.ok) throw new BusError(`Login check failed: ${r.status} ${msgOf(r)}`);
 }
@@ -257,10 +261,11 @@ export const takenSeats = dep => dep?.tickets?.filter(t => !t.status || /^booked
 
 export const opensKey = it => isOpen(it.route, it.dep) ? 0 : nextOpening(it.route) ?? Infinity;
 
-async function findDeparture(route, { id, cookie = COOKIE, signal } = {}) {
-  await authorizedUser(cookie, signal);
-  const r = await request('GET', '/departure/current', undefined, cookie, signal);
-  if (siteUnavailable(r)) throw new SiteUnavailable(`Departure lookup returned HTTP ${r.status}.`, r);
+async function findDeparture(route, { id, login, cookie = COOKIE, signal } = {}) {
+  const user = await authorizedUser(cookie, signal, BOOKING_READ_TIMEOUT);
+  if (login != null) requirePlanLogin(user, login);
+  const r = await request('GET', '/departure/current', undefined, cookie, signal, BOOKING_READ_TIMEOUT);
+  checkReadAvailability(r, 'Departure lookup');
   if (!r.ok) throw new BusError(`Could not check departures (HTTP ${r.status}).`);
   return openDeps(r).find(d => (d.route?.id ?? d.route_id) === route.id && (id == null || d.id === id)) ?? null;
 }
@@ -325,7 +330,7 @@ async function grab(route, o) {
     result = await attemptRoute(route, trip, o);
   } catch (e) {
     if (!(e instanceof SiteUnavailable)) throw e;
-    result = { outage: true, retryAfter: e.retryAfter };
+    result = readOutage(e);
   }
   return result.outage ? recoverBooking(route, trip, result, o) : result;
 }
@@ -336,12 +341,11 @@ async function attemptRoute(route, trip, o) {
   const tick = o.tick ?? (() => {});
   const phase = (p, t) => o.onPhase?.(p, t, route);
   signal?.throwIfAborted();
-  const cookie = COOKIE;
-  requirePlanLogin(await authorizedUser(cookie, signal), o.login);
-  let dep = await findDeparture(route, { cookie, signal });
+  const lookup = () => findDeparture(route, { id: trip.dep?.id, login: o.login, signal });
+  let dep = await lookup();
   signal?.throwIfAborted();
-  trip.dep = dep;
-  if (isOpen(route, dep)) {
+  if (dep) trip.dep = dep;
+  if (dep && (trip.scheduled === null || trip.scheduled <= serverNow() || (!o.departures?.has(route.id) && isOpen(route, dep)))) {
     log(`[${name}] booking is open - firing now`);
     trip.scheduled = null;
     trip.retryFrom = serverNow();
@@ -349,7 +353,10 @@ async function attemptRoute(route, trip, o) {
     return rush(route, trip, o);
   }
   const opensAt = trip.scheduled;
-  if (opensAt === null) return { ok: false, reason: 'not open and has no valid opening time' };
+  if (opensAt === null) {
+    if (trip.dep && serverNow() < recoveryDeadline(route, trip)) return { outage: true };
+    return { ok: false, reason: 'not open and has no valid opening time' };
+  }
   phase('waiting', opensAt);
   log(`[${name}] booking opens at ${clock(opensAt)}`);
   if (sessionExpiry() < opensAt) log(`WARNING: your login expires at ${clock(sessionExpiry())}, before booking opens - refresh the cookie before then.`);
@@ -358,13 +365,13 @@ async function attemptRoute(route, trip, o) {
   // ~75s before: reload cookie, check login (renew it if needed), measure clock offset + ping precisely
   phase('preparing', opensAt);
   try { reloadCookie(); } catch {}
-  let me = await authenticate(COOKIE, signal);
+  let me = await authenticate(COOKIE, signal, BOOKING_READ_TIMEOUT);
   signal?.throwIfAborted();
   if ((me.status === 401 || sessionExpiry() < opensAt + o.duration * 1000) && o.relogin) {
     log('login expired or about to - renewing it');
     try {
       await o.relogin(opensAt - 10_000);
-      me = await authenticate(COOKIE, signal);
+      me = await authenticate(COOKIE, signal, BOOKING_READ_TIMEOUT);
       if (me.ok) log('login renewed');
     } catch (e) {
       if (e instanceof AccessError || e instanceof SiteUnavailable) throw e;
@@ -373,26 +380,35 @@ async function attemptRoute(route, trip, o) {
   }
   requireAuthenticated(me);
   requirePlanLogin(me.data, o.login);
-  log(await syncClock(30, signal));
+  const syncUntil = opensAt - CLOCK_SYNC_LEAD;
+  if (serverNow() < syncUntil) log(await syncClock(30, signal, syncUntil));
 
   const early = o.early ?? Math.round(oneWay + 120);
-  const sendAt = opensAt - early;
+  const lookupAt = opensAt - early;
   // the departure might be listed before booking opens; look for it while waiting
-  while (sendAt - serverNow() > 2500) {
-    dep ??= await findDeparture(route, { signal });
+  while (lookupAt - serverNow() > BOOKING_READ_TIMEOUT) {
+    dep ??= await lookup();
     if (dep) trip.dep = dep;
-    await waitUntil(Math.min(serverNow() + 2000, sendAt - 2500), signal, () => tick(opensAt));
+    await waitUntil(Math.min(serverNow() + 2000, lookupAt - BOOKING_READ_TIMEOUT), signal, () => tick(opensAt));
   }
-  // open a few keep-alive connections so the rush skips TCP/TLS handshakes
-  await sleepUntil(sendAt - 1500, signal);
-  const probes = await Promise.allSettled(Array.from({ length: BURST_INFLIGHT }, () => authenticate(COOKIE, signal)));
-  if (probes.every(p => p.status === 'rejected' ? p.reason instanceof SiteUnavailable : siteUnavailable(p.value))) {
-    return { outage: true, retryAfter: Math.max(...probes.map(p => p.status === 'rejected' ? p.reason.retryAfter : p.value.retryAfter)) };
+  // Warm one connection and verify the account close to opening. A slow
+  // warmup has its own deadline so it cannot block the booking window.
+  if (lookupAt - serverNow() >= 1000) {
+    await sleepUntil(lookupAt - 1500, signal);
+    const warmupTimeout = Math.min(1000, Math.floor(lookupAt - serverNow()) - 100);
+    if (warmupTimeout >= 250) {
+      const warmup = await authenticate(COOKIE, signal, warmupTimeout);
+      requireAuthenticated(warmup);
+      requirePlanLogin(warmup.data, o.login);
+    }
   }
-  await sleepUntil(sendAt, signal);
+  await sleepUntil(lookupAt, signal);
   signal?.throwIfAborted();
+  // The armed snapshot identifies the trip, but only a live lookup can make
+  // it eligible for a booking request.
+  trip.published = !!dep;
   phase('firing', opensAt);
-  log(`firing (${early}ms early, every ${o.interval}ms, every ${BURST_GAP}ms around the opening)${dep ? ` at departure #${dep.id}` : ''}`);
+  log(`Ready for booking at ${clock(opensAt)}${dep ? ` (departure #${dep.id})` : '; waiting for the departure to appear'}.`);
   return rush(route, trip, o);
 }
 
@@ -403,6 +419,9 @@ async function attemptRoute(route, trip, o) {
 function rush(route, trip, o) {
   const opensAt = trip.retryFrom;
   return new Promise(resolve => {
+    let published = trip.published ?? !!trip.dep;
+    const lookupController = new AbortController();
+    const lookupSignal = o.signal ? AbortSignal.any([o.signal, lookupController.signal]) : lookupController.signal;
     let inflight = 0, shots = 0, lastMsg = '', finished = false, next = 0;
     let booking = false; // one booking request at a time: never risk two seats
     const deadline = Math.max(opensAt, serverNow()) + o.duration * 1000;
@@ -410,21 +429,24 @@ function rush(route, trip, o) {
     const finish = r => {
       if (finished) return;
       finished = true;
+      lookupController.abort();
       resolve({ ...r, shots });
     };
     const say = (ms, m) => { if (m !== lastMsg) { lastMsg = m; o.log(`${rel(ms)}  ${m}`); } };
     const onErr = e => {
-      if (e instanceof SiteUnavailable) finish({ outage: true, retryAfter: e.retryAfter });
+      if (e instanceof SiteUnavailable) finish(readOutage(e));
       else if (!o.signal?.aborted) finish({ ok: false, fatal: true, reason: e.message });
     };
 
     const book = async () => {
-      if (booking || finished || o.signal?.aborted || serverNow() >= deadline) return;
+      const now = serverNow();
+      if (booking || finished || o.signal?.aborted || now < opensAt || now >= deadline) return;
       booking = true;
       try {
         const cookie = COOKIE;
-        requirePlanLogin(await authorizedUser(cookie, o.signal), o.login);
-        if (o.signal?.aborted || serverNow() >= deadline) return;
+        requirePlanLogin(await authorizedUser(cookie, o.signal, BOOKING_READ_TIMEOUT), o.login);
+        const authorizedAt = serverNow();
+        if (o.signal?.aborted || authorizedAt < opensAt || authorizedAt >= deadline) return;
         if (!o.dryRun) shots++;
         const result = await bookDeparture(trip.dep, cookie, opensAt, o.dryRun);
         if (result.message) say(result.at, result.message);
@@ -434,9 +456,11 @@ function rush(route, trip, o) {
       }
     };
     const look = async () => {
-      const found = await findDeparture(route, { signal: o.signal });
-      if (finished || trip.dep || !found) return;
+      const found = await findDeparture(route, { id: trip.dep?.id, login: o.login, signal: lookupSignal });
+      if (finished || published || !found) return;
       trip.dep = found;
+      published = true;
+      lookupController.abort();
       say(serverNow() - opensAt, `departure #${found.id} appeared`);
       inflight++;
       book().catch(onErr).finally(() => inflight--);
@@ -447,7 +471,7 @@ function rush(route, trip, o) {
       // An already submitted request may still create a ticket. Wait for its
       // reply before stopping or moving to a fallback route.
       if (booking && (o.signal?.aborted || now >= deadline)) return setTimeout(loop, 25);
-      if (!o.signal?.aborted && !trip.dep && inflight && now >= deadline) return setTimeout(loop, 25);
+      if (!o.signal?.aborted && !published && inflight && now >= deadline) return setTimeout(loop, 25);
       if (o.signal?.aborted) {
         const reason = o.signal.reason;
         return finish(reason instanceof AccessError
@@ -455,12 +479,16 @@ function rush(route, trip, o) {
           : { ok: false, fatal: true, stopped: true, reason: 'stopped' });
       }
       if (now >= deadline) return finish({ ok: false, reason: `no luck after ${o.duration}s (last answer: ${lastMsg || 'none'})` });
+      if (published && now < opensAt) {
+        // The departure is ready. Wake at opening instead of polling it again.
+        return now < opensAt - 20 ? setTimeout(loop, opensAt - now - 20) : setImmediate(loop);
+      }
       const burst = now >= burstFrom && now <= burstTo;
       if (burst && next > now + BURST_GAP) next = now; // don't carry the slow pace into the burst
-      if (now >= next && !(trip.dep && booking) && inflight < (burst ? BURST_INFLIGHT : MAX_INFLIGHT)) {
+      if (now >= next && !(published && booking) && inflight < (burst ? BURST_INFLIGHT : MAX_INFLIGHT)) {
         next = now + (burst ? BURST_GAP : o.interval);
         inflight++;
-        const attempt = trip.dep ? book().catch(onErr) : look().catch(e => { if (!trip.dep) onErr(e); });
+        const attempt = published ? book().catch(onErr) : look().catch(e => { if (!finished && !published) onErr(e); });
         attempt.finally(() => inflight--);
       }
       // spin through the burst (responses still get handled between turns),
@@ -508,22 +536,26 @@ function recoveryDeadline(route, trip) {
 // Returns the matching ticket, false when the site shows no matching ticket,
 // or null when the response is not enough to safely send a second request.
 async function checkSubmittedTicket(dep, cookie, signal) {
-  const r = await request('GET', '/tickets/latest', undefined, cookie, signal);
-  if (siteUnavailable(r) || r.status === 429) throw new SiteUnavailable('Ticket lookup is unavailable.', r);
+  const r = await request('GET', '/tickets/latest', undefined, cookie, signal, BOOKING_READ_TIMEOUT);
+  checkReadAvailability(r, 'Ticket lookup');
   if (r.status === 204 || (r.status === 404 && /^no (active )?tickets?( found)?[.!]?$/i.test(msgOf(r).trim()))) return false;
   if (!r.ok) return null;
   const ticket = r.data && Object.hasOwn(r.data, 'data') ? r.data.data : r.data;
   if (ticket === null) return false;
-  const status = ticket?.status;
+  const status = ticket && ticketStatus(ticket);
   const departure = ticket?.departure_id ?? ticket?.departure?.id ?? ticket?.departureId;
   if (/^cancell?ed$/i.test(status)) return false;
-  if (departure == null || !/^booked$/i.test(status)) return null;
+  if (departure == null || !['booked', 'waiting'].includes(status)) return null;
   return String(departure) === String(dep.id) ? ticket : false;
 }
 
+const readOutage = error => ({ outage: true, retryAfter: error.retryAfter, readStartedAt: error.readStartedAt });
+
 async function recoverBooking(route, trip, firstFailure, o) {
   const { signal } = o;
-  let { uncertain = false, shots = 0, retryAfter = 0 } = firstFailure;
+  let { uncertain = false, shots = 0 } = firstFailure;
+  let lastProbeAt = firstFailure.readStartedAt ?? Date.now();
+  let waitUntilAllowed = Date.now() + (firstFailure.retryAfter ?? 0);
   let deadline = recoveryDeadline(route, trip);
   let attempts = 0;
   const unconfirmed = { ok: false, fatal: true, unconfirmed: true };
@@ -532,21 +564,26 @@ async function recoverBooking(route, trip, firstFailure, o) {
 
   try {
     while (!signal?.aborted && serverNow() < deadline) {
-      const delay = Math.max(RECOVERY_DELAYS[Math.min(attempts++, RECOVERY_DELAYS.length - 1)], retryAfter);
-      await sleep(Math.min(deadline - serverNow(), Math.max(delay, trip.retryFrom - serverNow())), signal);
+      const interval = RECOVERY_DELAYS[Math.min(attempts++, RECOVERY_DELAYS.length - 1)];
+      // A timed-out read already used some or all of its retry interval.
+      // A server-directed wait is still measured from the failed response.
+      const now = Date.now();
+      const delay = Math.max(lastProbeAt + interval - now, waitUntilAllowed - now, trip.retryFrom - serverNow());
+      if (delay > 0) await sleep(Math.min(deadline - serverNow(), delay), signal);
       if (serverNow() >= deadline) break;
-      retryAfter = 0;
+      lastProbeAt = Date.now();
+      waitUntilAllowed = 0;
 
       try {
         const cookie = COOKIE;
-        requirePlanLogin(await authorizedUser(cookie, signal), o.login);
         if (uncertain) {
+          requirePlanLogin(await authorizedUser(cookie, signal, BOOKING_READ_TIMEOUT), o.login);
           const ticket = await checkSubmittedTicket(trip.dep, cookie, signal);
           if (ticket === null) continue;
           if (ticket) return { ok: true, recovered: true, ticket, dep: trip.dep, shots };
         }
 
-        const dep = await findDeparture(route, { id: trip.dep?.id, cookie, signal });
+        const dep = await findDeparture(route, { id: trip.dep?.id, login: o.login, cookie, signal });
         if (!dep) continue;
         trip.dep = dep;
         deadline = recoveryDeadline(route, trip);
@@ -556,7 +593,8 @@ async function recoverBooking(route, trip, firstFailure, o) {
         if (result.message) o.log(`[${label(route)}] ${result.message}`);
         if (result.outage) {
           uncertain = result.uncertain;
-          retryAfter = result.retryAfter ?? 0;
+          lastProbeAt = Date.now(); // keep a full pause after an ambiguous write
+          waitUntilAllowed = lastProbeAt + (result.retryAfter ?? 0);
         } else if (!result.retry) {
           return { ...result, recovered: result.ok, shots };
         } else {
@@ -568,7 +606,7 @@ async function recoverBooking(route, trip, firstFailure, o) {
           if (uncertain) return unconfirmed;
           throw e;
         }
-        retryAfter = e.retryAfter;
+        waitUntilAllowed = Date.now() + e.retryAfter;
       }
     }
   } catch (e) {
@@ -584,6 +622,7 @@ export function describeResult(r) {
   if (r.unconfirmed) return 'Booking not confirmed. Check your ticket before trying again.';
   if (r.stopped) return 'Stopped.';
   if (r.dry) return `DRY RUN: departure #${r.dep?.id} was bookable at ${rel(r.at)} - a real run would have booked here.`;
+  if (r.ticket && ticketStatus(r.ticket) === 'waiting') return 'Waitlist place confirmed after the bus site recovered.';
   if (r.ok && r.recovered) return r.ticket?.id == null ? 'Booked after the bus site recovered.' : `Booking confirmed after the outage (ticket #${r.ticket.id}).`;
   if (r.ok) return `BOOKED at ${rel(r.at)} after opening (${r.shots} request${r.shots === 1 ? '' : 's'})`;
   if (r.already) return `Server says: ${r.msg}`;
@@ -601,10 +640,10 @@ async function api(method, path, body) {
   return request(method, path, body, cookie);
 }
 
-async function authorizedUser(cookie, signal) {
+async function authorizedUser(cookie, signal, timeoutMs) {
   const session = verifiedSession;
   if (!session || session.cookie !== cookie || Date.now() - session.at >= IDENTITY_MAX_AGE) {
-    const r = await authenticate(cookie, signal);
+    const r = await authenticate(cookie, signal, timeoutMs);
     requireAuthenticated(r);
     return r.data;
   }
@@ -618,11 +657,11 @@ function requirePlanLogin(user, login) {
   }
 }
 
-async function authenticate(cookie, signal) {
+async function authenticate(cookie, signal, timeoutMs) {
   checkAccessConfiguration();
   // Identity comes from the authenticated bus endpoint, never a decoded JWT
   // or a login name supplied by the GUI. Redirects must not count as a login.
-  const r = await request('GET', '/auth/isAuth', undefined, cookie, signal);
+  const r = await request('GET', '/auth/isAuth', undefined, cookie, signal, timeoutMs);
   if (COOKIE === cookie) verifiedSession = null;
   if (r.ok && !siteUnavailable(r)) {
     assertAllowedLogin(r.data);
@@ -636,12 +675,19 @@ async function authenticate(cookie, signal) {
 const siteUnavailable = r => r.status === 408 || r.status >= 500 ||
   (r.ok && typeof r.data === 'string' && /^\s*</.test(r.data));
 
-async function request(method, path, body, cookie, signal) {
+function checkReadAvailability(response, label) {
+  if (response.status === 429) {
+    throw new SiteUnavailable(`${label} was rate limited.`, { ...response, retryAfter: Math.max(response.retryAfter, RATE_LIMIT_DELAY) });
+  }
+  if (siteUnavailable(response)) throw new SiteUnavailable(`${label} returned HTTP ${response.status}.`, response);
+}
+
+async function request(method, path, body, cookie, signal, timeoutMs = 8000) {
   const t0 = Date.now();
-  const timeout = AbortSignal.timeout(8000);
-  let res, t1, text;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  let retryAfter = 0;
   try {
-    res = await fetch(API + path, {
+    const res = await fetch(API + path, {
       method,
       redirect: 'error',
       headers: {
@@ -654,17 +700,24 @@ async function request(method, path, body, cookie, signal) {
       body: body && JSON.stringify(body),
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-    t1 = Date.now();
-    text = await res.text();
+    const t1 = Date.now();
+    const retry = res.headers.get('retry-after');
+    retryAfter = /^\d+$/.test(retry ?? '') ? Number(retry) * 1000 : Math.max(0, Date.parse(retry) - t1) || 0;
+    const result = { ok: res.ok, status: res.status, t0, t1, date: res.headers.get('date'), retryAfter };
+    // These statuses already tell us to back off. A proxy can send the status
+    // and Retry-After promptly while its error page takes seconds to finish.
+    if (res.status === 429 || res.status === 408 || res.status >= 500) {
+      void res.body?.cancel().catch(() => {});
+      return { ...result, data: res.statusText };
+    }
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = text; }
+    return { ...result, data };
   } catch (e) {
     signal?.throwIfAborted();
-    throw new SiteUnavailable(`Could not reach the bus site (${e.cause?.code ?? e.name}).`, { cause: e });
+    throw new SiteUnavailable(`Could not reach the bus site (${e.cause?.code ?? e.name}).`, { cause: e, t0, retryAfter });
   }
-  let data;
-  try { data = JSON.parse(text); } catch { data = text; }
-  const retry = res.headers.get('retry-after');
-  const retryAfter = /^\d+$/.test(retry ?? '') ? Number(retry) * 1000 : Math.max(0, Date.parse(retry) - Date.now()) || 0;
-  return { ok: res.ok, status: res.status, data, t0, t1, date: res.headers.get('date'), retryAfter };
 }
 
 function msgOf(r) {
@@ -675,20 +728,23 @@ function msgOf(r) {
 // The server's Date header has 1s resolution; many samples at different
 // sub-second phases narrow the offset down to tens of ms. We keep trusting the
 // local clock unless the samples prove it wrong.
-export async function syncClock(samples, signal) {
+export async function syncClock(samples, signal, until = Infinity) {
   let lo = -Infinity, hi = Infinity;
   const rtts = [];
   for (let i = 0; i < samples; i++) {
     signal?.throwIfAborted();
-    const r = await authenticate(COOKIE, signal).catch(() => null);
-    if (!r || siteUnavailable(r)) break;
+    const remaining = Math.floor(until - serverNow());
+    if (remaining < 250) break;
+    const r = await authenticate(COOKIE, signal, Math.min(BOOKING_READ_TIMEOUT, remaining)).catch(() => null);
+    if (!r || siteUnavailable(r) || r.status === 429) break;
     const d = Date.parse(r.date);
     if (d) {
       lo = Math.max(lo, d - r.t1);
       hi = Math.min(hi, d + 999 - r.t0);
       rtts.push(r.t1 - r.t0);
     }
-    await sleep(20 + Math.random() * 100, signal);
+    const pause = Math.min(20 + Math.random() * 100, until - serverNow());
+    if (pause > 0) await sleep(pause, signal);
   }
   if (!rtts.length) return 'clock sync failed - using your PC clock';
   rtts.sort((a, b) => a - b);

@@ -41,13 +41,17 @@ your 42 login. Without a valid access file the app refuses to book.
 3. Press **Arm**. Keep the console open; the PC is kept awake while armed
    (a closed laptop lid can still put it to sleep).
 
-If a selected bus becomes unavailable, remove it before arming. An armed plan
-uses the account that started it. If you press **Stop** after the booking request
-was sent, the app waits for the reply.
+Arming uses the displayed selection, then the booking engine checks the account
+and departure. For scheduled trips, the app can look up the departure ahead of
+time and sends the booking request once bookings open. If you press **Stop**
+after the booking request was sent, the app waits for the reply.
 
-If the site is down at booking time, the plan stays armed and checks again with
-increasing pauses, up to 30 seconds between checks unless the site asks it to wait
-longer. It retries the same trip until the departure time, or for up to 30 minutes
+If the site is down at booking time, the plan stays armed. The first recovery
+check starts within about a second of a quick failure. A slow check counts toward
+its retry interval. The app checks at most once per interval, backing off to about
+five seconds during a longer outage. It waits longer when the site requests it
+or limits traffic.
+It retries the same trip until the departure time, or for up to 30 minutes
 when the departure time is unknown. If a booking request may have gone through,
 the app checks for an existing ticket before retrying. If it cannot confirm the
 outcome, check **Your ticket** before starting a new plan.
