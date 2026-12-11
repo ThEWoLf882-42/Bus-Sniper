@@ -42,8 +42,12 @@ your 42 login. Without a valid access file the app refuses to book.
    (a closed laptop lid can still put it to sleep).
 
 Arming uses the displayed selection, then the booking engine checks the account
-and departure. For scheduled trips, the app can look up the departure ahead of
-time and sends the booking request once bookings open. If you press **Stop**
+and departure. The GUI lets you arm as soon as routes load, even while your
+ticket is still loading. If you arm immediately after the site lists your
+departure, the engine can use that same lookup for up to 250 ms. For scheduled
+trips, a fresh login check carries through to opening. If the site recovers
+just before opening, the app can recheck a previously listed departure in
+advance and send the booking request at opening. If you press **Stop**
 after the booking request was sent, the app waits for the reply.
 The log shows how long the first request took to send after the departure was
 ready, and how long the site took to respond.
@@ -147,5 +151,5 @@ already distributed. Allowed users can share their authenticated sessions too.
 For enforceable access and revocation, keep the booking engine and authorization
 on a server you control. See [OWASP's authorization guidance](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html#verify-that-authorization-checks-are-performed-in-the-right-location).
 
-Run the offline security checks with `node --test test/access.test.mjs`. Tests
-use temporary keys and a local mock bus API; they never book on the real site.
+Run the offline booking checks with `node --test`. The tests use temporary
+access keys and a mock bus API.

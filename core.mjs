@@ -35,8 +35,10 @@ let cookieFile = null;
 let COOKIE = '';
 let verifiedSession = null;
 const IDENTITY_MAX_AGE = 60_000;
+const PREP_IDENTITY_MAX_AGE = 2500; // reuse a site login check made in the last 2.5s
 let clockOffset = 0; // server clock minus local clock, ms
 let oneWay = 50;     // estimated one-way latency, ms
+let hasClockEstimate = false;
 export const serverNow = () => Date.now() + clockOffset;
 export const clockInfo = () => ({ offset: Math.round(clockOffset), ping: Math.round(oneWay * 2) });
 
@@ -60,7 +62,7 @@ export async function saveCookie(raw) {
   requireAuthenticated(r);
   writeFileSync(cookieFile, `${cookie}\n`, { mode: 0o600 });
   setCookie(cookie);
-  verifiedSession = { cookie, user: r.data, at: Date.now() };
+  verifiedSession = { cookie, response: r, at: Date.now() };
 }
 
 function setCookie(cookie) {
@@ -114,6 +116,10 @@ export function sessionExpiry() {
 export async function whoami() {
   const r = await api('GET', '/auth/isAuth');
   requireAuthenticated(r);
+  const date = Date.parse(r.date);
+  if (!hasClockEstimate && Number.isFinite(date)) {
+    setClockEstimate(date - r.t1, date + 999 - r.t0, r.t1 - r.t0);
+  }
   return r.data;
 }
 
@@ -237,14 +243,19 @@ export async function cancelTicket(id, login) {
 
 // ---------- data ----------
 
+const liveDepartures = new WeakMap();
+const INITIAL_LOOKUP_MAX_AGE = 250;
+
 // Upcoming routes merged with currently listed departures, soonest first.
 export async function loadItems() {
+  const cookie = COOKIE;
   const [up, cur] = await Promise.all([api('GET', '/departure/upcoming'), api('GET', '/departure/current')]);
   if (!up.ok) throw new BusError(`Could not load upcoming departures: ${up.status} ${msgOf(up)}`);
   const byRoute = new Map();
   for (const route of asArray(up.data)) byRoute.set(route.id, { route, dep: null });
   for (const dep of openDeps(cur)) {
     const id = dep.route?.id ?? dep.route_id;
+    if (dep.id != null) liveDepartures.set(dep, { cookie, routeId: id, id: dep.id, departureTime: dep.departure_time, at: cur.t1 });
     const item = byRoute.get(id) ?? { route: dep.route ?? { id, name: `departure ${dep.id}` }, dep: null };
     item.dep = dep;
     byRoute.set(id, item);
@@ -262,9 +273,17 @@ export const takenSeats = dep => dep?.tickets?.filter(t => !t.status || /^booked
 
 export const opensKey = it => isOpen(it.route, it.dep) ? 0 : nextOpening(it.route) ?? Infinity;
 
-async function findDeparture(route, { id, login, cookie = COOKIE, signal } = {}) {
+async function findDeparture(route, { id, login, cookie = COOKIE, signal, initialDep } = {}) {
   const user = await authorizedUser(cookie, signal, BOOKING_READ_TIMEOUT);
   if (login != null) requirePlanLogin(user, login);
+  // Selecting an item immediately after loading it can use that same authenticated read.
+  // Only the original object carries provenance. Recheck freshness after any login wait.
+  const seen = liveDepartures.get(initialDep);
+  if (seen && seen.cookie === cookie && seen.routeId === route.id && seen.id === id && id != null &&
+      initialDep.departure_time === seen.departureTime && (!seen.departureTime || Date.parse(seen.departureTime) > serverNow())) {
+    const age = Date.now() - seen.at;
+    if (age >= 0 && age <= INITIAL_LOOKUP_MAX_AGE) return initialDep;
+  }
   const r = await request('GET', '/departure/current', undefined, cookie, signal, BOOKING_READ_TIMEOUT);
   checkReadAvailability(r, 'Departure lookup');
   if (!r.ok) throw new BusError(`Could not check departures (HTTP ${r.status}).`);
@@ -342,8 +361,8 @@ async function attemptRoute(route, trip, o) {
   const tick = o.tick ?? (() => {});
   const phase = (p, t) => o.onPhase?.(p, t, route);
   signal?.throwIfAborted();
-  const lookup = () => findDeparture(route, { id: trip.dep?.id, login: o.login, signal });
-  let dep = await lookup();
+  const lookup = initialDep => findDeparture(route, { id: trip.dep?.id, login: o.login, signal, initialDep });
+  let dep = await lookup(trip.dep);
   signal?.throwIfAborted();
   if (dep) trip.dep = dep;
   if (dep && (trip.scheduled === null || trip.scheduled <= serverNow() || (!o.departures?.has(route.id) && isOpen(route, dep)))) {
@@ -367,13 +386,17 @@ async function attemptRoute(route, trip, o) {
   // ~75s before: reload cookie, check login (renew it if needed), measure clock offset + ping precisely
   phase('preparing', opensAt);
   try { reloadCookie(); } catch {}
-  let me = await authenticate(COOKIE, signal, BOOKING_READ_TIMEOUT);
+  let me = await sessionResponse(COOKIE, signal, BOOKING_READ_TIMEOUT, PREP_IDENTITY_MAX_AGE);
   signal?.throwIfAborted();
   if ((me.status === 401 || sessionExpiry() < opensAt + o.duration * 1000) && o.relogin) {
     log('login expired or about to - renewing it');
     try {
+      const beforeRenewal = verifiedSession;
       await o.relogin(opensAt - 10_000);
-      me = await authenticate(COOKIE, signal, BOOKING_READ_TIMEOUT);
+      // saveCookie verifies the new session with the site before returning.
+      // A custom renewal that did not verify it still needs a live check.
+      const maxAge = verifiedSession === beforeRenewal ? 0 : PREP_IDENTITY_MAX_AGE;
+      me = await sessionResponse(COOKIE, signal, BOOKING_READ_TIMEOUT, maxAge);
       if (me.ok) log('login renewed');
     } catch (e) {
       if (e instanceof AccessError || e instanceof SiteUnavailable) throw e;
@@ -399,7 +422,7 @@ async function attemptRoute(route, trip, o) {
     await sleepUntil(lookupAt - 1500, signal);
     const warmupTimeout = Math.min(1000, Math.floor(lookupAt - serverNow()) - 100);
     if (warmupTimeout >= 250) {
-      const warmup = await authenticate(COOKIE, signal, warmupTimeout);
+      const warmup = await sessionResponse(COOKIE, signal, warmupTimeout, PREP_IDENTITY_MAX_AGE);
       requireAuthenticated(warmup);
       requirePlanLogin(warmup.data, o.login);
     }
@@ -574,6 +597,8 @@ async function recoverBooking(route, trip, firstFailure, o) {
   let waitUntilAllowed = Date.now() + (firstFailure.retryAfter ?? 0);
   let verifyAbsenceAt = uncertain ? Date.now() + AMBIGUOUS_WRITE_PAUSE : 0;
   let deadline = recoveryDeadline(route, trip);
+  let canCheckAhead = !uncertain && trip.dep?.id != null && trip.scheduled !== null &&
+    (o.early == null || o.early >= RECOVERY_INTERVAL);
   const unconfirmed = { ok: false, fatal: true, unconfirmed: true };
   o.onPhase?.('recovering', null, route);
   o.log(`[${label(route)}] Bus site unavailable. Waiting to retry until ${clock(deadline)}.`);
@@ -583,7 +608,13 @@ async function recoverBooking(route, trip, firstFailure, o) {
       // A timed-out read already used some or all of its retry interval.
       // A server-directed wait is still measured from the failed response.
       const now = Date.now();
-      const delay = Math.max(lastProbeAt + RECOVERY_INTERVAL - now, waitUntilAllowed - now, trip.retryFrom - serverNow());
+      const permittedIn = Math.max(0, lastProbeAt + RECOVERY_INTERVAL - now, waitUntilAllowed - now);
+      let lookupIn = trip.retryFrom - serverNow();
+      // Recheck a previously listed departure before opening if a whole probe
+      // interval fits. An empty response still leaves the opening probe on time.
+      if (canCheckAhead && lookupIn >= permittedIn + RECOVERY_INTERVAL) lookupIn -= RECOVERY_INTERVAL;
+      canCheckAhead = false;
+      const delay = Math.max(permittedIn, lookupIn);
       if (delay > 0) await sleep(Math.min(deadline - serverNow(), delay), signal);
       if (serverNow() >= deadline) break;
       lastProbeAt = Date.now();
@@ -605,8 +636,13 @@ async function recoverBooking(route, trip, firstFailure, o) {
         if (!dep) continue;
         trip.dep = dep;
         deadline = recoveryDeadline(route, trip);
-        if (serverNow() >= deadline || signal?.aborted) break;
         markDepartureReady(trip);
+        if (serverNow() < trip.retryFrom) {
+          await sleepUntil(Math.min(trip.retryFrom, deadline), signal);
+          requirePlanLogin(await authorizedUser(COOKIE, signal, BOOKING_READ_TIMEOUT), o.login);
+        }
+        if (serverNow() >= deadline || signal?.aborted) break;
+        if (cookie !== COOKIE || serverNow() < trip.retryFrom) continue;
         if (!o.dryRun) shots++;
         const result = await bookDeparture(trip, cookie, o);
         if (result.message) o.log(`[${label(route)}] ${result.message}`);
@@ -660,15 +696,21 @@ async function api(method, path, body) {
   return request(method, path, body, cookie);
 }
 
-async function authorizedUser(cookie, signal, timeoutMs) {
+async function sessionResponse(cookie, signal, timeoutMs, maxAge) {
+  signal?.throwIfAborted();
   const session = verifiedSession;
-  if (!session || session.cookie !== cookie || Date.now() - session.at >= IDENTITY_MAX_AGE) {
-    const r = await authenticate(cookie, signal, timeoutMs);
-    requireAuthenticated(r);
-    return r.data;
+  const age = session ? Date.now() - session.at : Infinity;
+  if (session?.cookie === cookie && age >= 0 && age < maxAge) {
+    assertAllowedLogin(session.response.data);
+    return session.response;
   }
-  assertAllowedLogin(session.user);
-  return session.user;
+  return authenticate(cookie, signal, timeoutMs);
+}
+
+async function authorizedUser(cookie, signal, timeoutMs) {
+  const r = await sessionResponse(cookie, signal, timeoutMs, IDENTITY_MAX_AGE);
+  requireAuthenticated(r);
+  return r.data;
 }
 
 function requirePlanLogin(user, login) {
@@ -685,7 +727,7 @@ async function authenticate(cookie, signal, timeoutMs) {
   if (COOKIE === cookie) verifiedSession = null;
   if (r.ok && !siteUnavailable(r)) {
     assertAllowedLogin(r.data);
-    if (COOKIE === cookie) verifiedSession = { cookie, user: r.data, at: Date.now() };
+    if (COOKIE === cookie) verifiedSession = { cookie, response: r, at: Date.now() };
   }
   return r;
 }
@@ -749,6 +791,12 @@ function msgOf(r) {
 // The server's Date header has 1s resolution; many samples at different
 // sub-second phases narrow the offset down to tens of ms. We keep trusting the
 // local clock unless the samples prove it wrong.
+function setClockEstimate(lo, hi, ping) {
+  clockOffset = lo <= hi ? Math.min(Math.max(0, lo), hi) : 0;
+  oneWay = ping / 2;
+  hasClockEstimate = true;
+}
+
 export async function syncClock(samples, signal, until = Infinity) {
   let lo = -Infinity, hi = Infinity;
   const rtts = [];
@@ -769,8 +817,7 @@ export async function syncClock(samples, signal, until = Infinity) {
   }
   if (!rtts.length) return 'clock sync failed - using your PC clock';
   rtts.sort((a, b) => a - b);
-  oneWay = rtts[rtts.length >> 1] / 2;
-  clockOffset = lo <= hi ? Math.min(Math.max(0, lo), hi) : 0;
+  setClockEstimate(lo, hi, rtts[rtts.length >> 1]);
   const off = Math.round(clockOffset);
   const skew = off === 0 ? 'in sync with the server' : `${Math.abs(off)}ms ${off > 0 ? 'behind' : 'ahead of'} the server`;
   return `ping ~${Math.round(oneWay * 2)}ms, your clock is ${skew} (+-${Math.round((hi - lo) / 2)}ms)`;
@@ -785,13 +832,15 @@ function sleep(ms, signal) {
   });
 }
 
-// setTimeout on Windows is ~15ms coarse, so spin for the last few ms
+// Near the target time, check each event-loop turn so pending I/O and Stop
+// can still run without waiting on a coarse timer.
 async function sleepUntil(t, signal) {
   for (;;) {
+    signal?.throwIfAborted();
     const left = t - serverNow();
     if (left <= 0) return;
     if (left > 30) await sleep(left - 25, signal);
-    else { while (serverNow() < t); return; }
+    else await new Promise(resolve => setImmediate(resolve));
   }
 }
 

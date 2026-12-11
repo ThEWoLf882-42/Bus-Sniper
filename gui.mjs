@@ -24,11 +24,15 @@ let lastCancellation = null;
 let rosterAvatars = null;
 let loginTask = null, loginText = null, autoLogin = true;
 let ready = false; // first login check done
+let initialLoad;
+let refreshVersion = 0;
 
-async function refresh() {
+async function refresh({ waitForTicket = true } = {}) {
+  const version = ++refreshVersion;
   try {
     bus.reloadCookie();
     const authenticated = await bus.whoami();
+    if (version !== refreshVersion) return;
     if (user?.login !== authenticated.login) {
       latest = null;
       items = [];
@@ -38,6 +42,7 @@ async function refresh() {
     authError = null;
     autoLogin = true; // next time it expires, log in again by itself
   } catch (e) {
+    if (version !== refreshVersion) return;
     user = null;
     latest = null;
     items = [];
@@ -51,10 +56,16 @@ async function refresh() {
     }
     return;
   }
-  const [ticket, departures] = await Promise.allSettled([bus.latestTicket(), bus.loadItems()]);
-  if (ticket.status === 'fulfilled') latest = ticket.value;
-  if (departures.status === 'rejected') throw departures.reason;
-  items = departures.value;
+  const login = user.login;
+  const departures = bus.loadItems().then(value => {
+    if (version === refreshVersion && user?.login === login) items = value;
+  }, error => {
+    if (version === refreshVersion) throw error;
+  });
+  const ticket = bus.latestTicket().then(value => {
+    if (version === refreshVersion && user?.login === login) latest = value;
+  }, () => {});
+  await (waitForTicket ? Promise.all([departures, ticket]) : departures);
 }
 
 // One login at a time; a booking job that needs one joins the running one.
@@ -64,7 +75,9 @@ function startLogin({ deadline } = {}) {
       const cookie = await relogin({ deadline, log: m => (loginText = m) });
       await bus.saveCookie(cookie);
       loginText = null;
-      await refresh();
+      // The booking engine verifies the renewed account before continuing.
+      // Its completion handler refreshes the GUI, including the ticket.
+      if (!job?.running) await refresh();
     } catch (e) {
       loginText = `Login failed: ${e.message}`;
       throw e;
@@ -213,6 +226,7 @@ const server = http.createServer(async (req, res) => {
     const body = req.method === 'POST' ? await readJson(req) : {};
     switch (`${req.method} ${url.pathname}`) {
       case 'GET /api/state':
+        if (!ready) await initialLoad;
         return send(200, state());
       case 'POST /api/refresh':
         await refresh();
@@ -341,7 +355,7 @@ server.on('error', e => {
   if (e.code === 'EADDRINUSE' && server.listening === false && PORT !== 0) server.listen(0, '127.0.0.1');
   else throw e;
 });
-server.listen(PORT, '127.0.0.1', async () => {
+server.listen(PORT, '127.0.0.1', () => {
   const url = `http://127.0.0.1:${server.address().port}/?t=${TOKEN}`;
   console.log(`Bus GUI running at ${url}`);
   console.log('Keep this window open - closing it stops the booking.');
@@ -349,9 +363,9 @@ server.listen(PORT, '127.0.0.1', async () => {
   console.log(`Browser: ${b ? `${b.name} (${b.open ? 'already open' : b.note ?? 'your default'})` : 'system default (login window unavailable)'}`);
   // page first, so a login window that pops up next has the page explaining it
   if (!process.env.BUS_GUI_NO_OPEN) openInBrowser(url);
-  await bus.syncClock(8).catch(() => {});
-  await refresh().catch(e => { authError = e.message; });
-  ready = true;
+  initialLoad = refresh({ waitForTicket: false })
+    .catch(e => { authError = e.message; })
+    .finally(() => { ready = true; });
 });
 
 // keep the list fresh while idle (opening times roll over, seats fill up)
