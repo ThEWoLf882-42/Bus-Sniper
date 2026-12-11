@@ -233,7 +233,7 @@ const server = http.createServer(async (req, res) => {
         return send(200, state());
       case 'POST /api/login':
         if (job?.running || savingCookie || cancellingTicket) return send(409, { error: 'Wait for the current action to finish before changing the login.' });
-        if (!canLogin()) return send(400, { error: 'No login window available (needs Chrome, Edge, Brave or Firefox, and Node 22+). Paste the cookie instead.' });
+        if (!canLogin()) return send(400, { error: 'The login window needs Node 22+ and a supported browser such as Chrome, Brave or Firefox. You can also paste a cookie.' });
         startLogin().catch(() => {});
         return send(200, state());
       case 'POST /api/cookie':
@@ -360,7 +360,8 @@ server.listen(PORT, '127.0.0.1', () => {
   console.log(`Bus GUI running at ${url}`);
   console.log('Keep this window open - closing it stops the booking.');
   const b = findBrowser();
-  console.log(`Browser: ${b ? `${b.name} (${b.open ? 'already open' : b.note ?? 'your default'})` : 'system default (login window unavailable)'}`);
+  if (b) console.log(`Browser: ${b.name}${b.open ? ' (already open)' : b.note ? ` (${b.note})` : ''}`);
+  else console.log('No supported browser found. Open the link above in Chrome, Brave or Firefox.');
   // page first, so a login window that pops up next has the page explaining it
   if (!process.env.BUS_GUI_NO_OPEN) openInBrowser(url);
   initialLoad = refresh({ waitForTicket: false })

@@ -16,7 +16,7 @@ Works on Windows, macOS and Linux. Needs **Node.js 22 or newer** - check with `n
 | macOS   | First time: in Terminal, `chmod +x "Start GUI.command"`. Then double-click `Start GUI.command` (if macOS blocks it: right-click > Open) |
 | Linux   | Run `bash start-gui.sh` |
 
-A console window stays open (that's the bot: keep it open) and the GUI opens in your default browser.
+A console window stays open (that's the bot: keep it open) and the GUI opens in a supported browser.
 
 On Linux, run `bash start-gui.sh --setup-node` to install or verify Node without
 opening the GUI. After the first install, open a new Bash or Zsh terminal to use
@@ -34,7 +34,7 @@ Terminal version: run `git pull` yourself.
 The owner must first provide `access-public.pem` and a signed `access.json` for
 your 42 login. Without a valid access file the app refuses to book.
 
-1. **Log in**: click *Log in with 42*. A separate window of your default browser opens
+1. **Log in**: click *Log in with 42*. A separate window of the selected browser opens
    (its own profile; your normal browsing isn't touched). Log in, tick *Remember me* if shown;
    the window closes by itself.
 2. Click buses in the order you want them (#1 is tried first; #2 only if #1 fails or is full).
@@ -70,11 +70,12 @@ allows cancellation for that ticket.
 When the login expires (every 7 days) it renews by itself in the background while 42 still
 remembers you; otherwise the login window pops up again, also ~1 minute before a bus opens.
 
-The GUI and the login window always use the same browser, picked at start (the console
-says which): one that's already open (your default if several are), else your default browser.
-Works with Chrome, Brave, Chromium, Vivaldi, Opera, Firefox (and Edge if it's your default).
-If yours is Safari, Arc or a Flatpak browser, another installed one is used for both.
-To force one: set `BUS_BROWSER=/path/to/browser`.
+The GUI and login window share a browser. The app prefers an open, supported
+browser, then a supported default browser, then an installed fallback. It
+supports Chrome, Brave, Chromium, Vivaldi, Opera and Firefox. If your default is
+Edge, Safari or Arc, the app looks for a supported browser. If none is available,
+the console prints the GUI link for you to open manually. To select a supported
+browser yourself, set `BUS_BROWSER=/path/to/browser`.
 
 ## Terminal version
 

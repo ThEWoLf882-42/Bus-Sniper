@@ -34,8 +34,8 @@ Options
                          outage checks continue until departure and respect site rate limits
       --cookie-file <p>  cookie file (default: cookie.txt next to this script)
 
-Login: when you're not logged in (or the login expired) a Chrome/Edge/Brave/
-Firefox window opens on the 42 login page; log in and it closes by itself.
+Login: when you're not logged in (or the login expired) a supported browser
+such as Chrome, Brave or Firefox opens the 42 login page. It closes after login.
 Later renewals usually happen invisibly. Without a browser (or Node < 22):
 export the cookies of a ${bus.ORIGIN}/home tab as JSON with a cookie
 extension into cookie.txt. Only cookies for that site are used.

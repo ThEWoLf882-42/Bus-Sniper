@@ -1,4 +1,4 @@
-// Log in to bus-med through a window of your default browser, then read the
+// Log in to bus-med through a window of the selected browser, then read the
 // session cookie straight out of it. The window runs on its own profile in
 // ./.login (your normal browsing is never touched); that profile remembers
 // your 42 login, so later renewals can usually run invisibly.
@@ -22,8 +22,8 @@ const LOGIN_URL = `${ORIGIN}/api/auth/42`;
 
 // One browser for everything (the GUI page and the login window), picked once
 // per run: one that's already open (your default if several are), else your
-// default browser, else the first installed fallback. Edge only if it's your
-// default. BUS_BROWSER=/path/to/browser overrides all of this.
+// default browser, else the first installed fallback. BUS_BROWSER can select
+// an installed browser supported by the login driver.
 let chosen;
 export function findBrowser() {
   if (chosen === undefined) chosen = pickBrowser();
@@ -31,10 +31,11 @@ export function findBrowser() {
 }
 
 function pickBrowser() {
-  if (process.env.BUS_BROWSER) return describe(process.env.BUS_BROWSER);
+  const usable = b => !!b?.kind && existsSync(b.exe);
+  const override = describe(process.env.BUS_BROWSER);
+  if (usable(override)) return override;
   let def = null;
   try { def = describe(defaultBrowserExe()); } catch {}
-  const usable = b => !!b?.kind && existsSync(b.exe) && (b.name !== 'Edge' || def?.name === 'Edge');
   const open = runningBrowsers().filter(usable);
   const pick = open.find(b => b.name === def?.name) ?? open[0];
   if (pick) return { ...pick, open: true };
@@ -43,20 +44,19 @@ function pickBrowser() {
   return fallback ? { ...fallback, note: `${def?.name ?? 'your default browser'} can't be used for this` } : null;
 }
 
-// Open a page in the chosen browser (a new tab in your normal window), or
-// with the system's default handler if there's no usable browser.
+// Open a tab in the selected browser. When none is available, the console
+// link can be opened manually.
 export function openInBrowser(url) {
   const b = findBrowser();
-  const [cmd, args] = !b ? (process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]]
-      : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]])
-    // macOS: hand the URL to the running app instead of starting a second copy
-    : process.platform === 'darwin' ? ['open', ['-a', b.exe.replace(/\.app\/.*$/, '.app'), url]]
+  if (!b) return;
+  // macOS: hand the URL to the running app instead of starting a second copy
+  const [cmd, args] = process.platform === 'darwin' ? ['open', ['-a', b.exe.replace(/\.app\/.*$/, '.app'), url]]
     : [b.exe, [url]];
   spawn(cmd, args, { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
 }
 
 // main browser processes with a window (Windows) / running (macOS, Linux)
-const BROWSER_BINARY = /^(firefox(-bin|-esr)?|(google[- ])?chrome(-stable)?|chromium(-browser)?|brave([- ]browser)?|msedge|microsoft[- ]edge|vivaldi(-bin)?|opera|librewolf|waterfox|floorp)$/i;
+const BROWSER_BINARY = /^(firefox(-bin|-esr)?|(google[- ])?chrome(-stable)?|chromium(-browser)?|brave([- ]browser)?|vivaldi(-bin)?|opera|librewolf|waterfox|floorp)$/i;
 
 function runningBrowsers() {
   let paths = [];
@@ -85,11 +85,11 @@ const run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', windowsHi
 function describe(exe) {
   if (!exe) return null;
   const file = basename(exe).replace(/\.exe$/i, '');
-  // Arc, Safari, flatpak wrappers etc. can't be driven this way (kind: null)
+  // Edge, Arc, Safari and unsupported wrappers have no login driver selected.
   const name = file.match(/firefox|chromium|chrome|brave|edge|vivaldi|opera|librewolf|waterfox|floorp|safari/i)?.[0].toLowerCase() ?? file;
   const pretty = name[0].toUpperCase() + name.slice(1);
   const kind = /^(firefox|librewolf|waterfox|floorp)$/.test(name) ? 'firefox'
-    : /^(chromium|chrome|brave|edge|vivaldi|opera)$/.test(name) ? 'chromium' : null;
+    : /^(chromium|chrome|brave|vivaldi|opera)$/.test(name) ? 'chromium' : null;
   return { kind, name: pretty, exe };
 }
 
@@ -132,13 +132,12 @@ function defaultBrowserExe() {
 
 const MAC_APPS = {
   'com.google.chrome': 'Google Chrome.app', 'org.mozilla.firefox': 'Firefox.app', 'com.brave.browser': 'Brave Browser.app',
-  'org.chromium.chromium': 'Chromium.app', 'com.microsoft.edgemac': 'Microsoft Edge.app', 'com.vivaldi.vivaldi': 'Vivaldi.app',
+  'org.chromium.chromium': 'Chromium.app', 'com.vivaldi.vivaldi': 'Vivaldi.app',
   'com.operasoftware.opera': 'Opera.app', 'org.mozilla.firefoxdeveloperedition': 'Firefox Developer Edition.app',
 };
 
 const which = bin => (process.env.PATH ?? '').split(delimiter).filter(Boolean).map(d => join(d, bin)).find(existsSync);
 
-// never Edge unless it's your default
 function fallbacks() {
   if (process.platform === 'win32') {
     const bases = [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA].filter(Boolean);
@@ -179,7 +178,7 @@ export async function browserLogin({ silent = false, timeout, log = () => {}, si
   checkAccessConfiguration();
   if (typeof WebSocket === 'undefined') throw new BusError('the login window needs Node.js 22 or newer - update Node, or paste the cookie by hand');
   const browser = findBrowser();
-  if (!browser) throw new BusError('no Chrome, Edge, Brave or Firefox found for the login window - install one, or paste the cookie by hand');
+  if (!browser) throw new BusError('no supported browser found for the login window - install Chrome, Brave or Firefox, or paste the cookie by hand');
   if (!(timeout > 0)) throw new BusError('no time left to log in');
   const note = browser.note ? ` (${browser.note}, using ${browser.name})` : '';
   log(silent ? `renewing login in the background${note}` : `opened the login window in ${browser.name}${note} - log in with 42 there, it closes by itself when you're done`);
@@ -271,7 +270,7 @@ export async function launchBrowser(browser, { headless, url, deadline = Infinit
 async function startBrowser(browser, { profile, headless, url, deadline, signal, release }) {
   const port = await freePort();
   const driver = browser.kind === 'firefox' ? firefox : chromium;
-  // Some launchers (Edge, Chrome on first run) hand off to another process and
+  // Some launchers (including Chrome on first run) hand off to another process and
   // exit right away, so the process is only watched for "couldn't start at all";
   // whether the window is still open is asked over the protocol instead.
   const proc = spawn(browser.exe, driver.args({ profile, port, headless, url }), { stdio: 'ignore' });
