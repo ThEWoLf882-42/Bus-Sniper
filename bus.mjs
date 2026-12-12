@@ -31,8 +31,8 @@ Options
       --lock-screen      lock your session when a real booking plan finishes
       --test-screen-lock lock your session now, report the method, then exit
       --early <ms>       start looking for the departure before opening (default: auto)
-      --interval <ms>    gap between requests, except during the 5ms burst
-                         from just before to 300ms after opening (default 40)
+      --interval <ms>    gap between requests, except during the 2ms burst
+                         from just before to 300ms after opening (default ${bus.DEFAULTS.interval})
       --duration <s>     normal attempts after opening (default 15 seconds)
                          outage checks continue until departure and respect site rate limits
       --cookie-file <p>  cookie file (default: cookie.txt next to this script)

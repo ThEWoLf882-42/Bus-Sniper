@@ -7,7 +7,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 // Use an isolated copy because the verifier reads its grant beside the module.
-async function fixture(t, { initialCookie = 'sid=demo', firstReadUnavailable = false } = {}) {
+async function fixture(t, { initialCookie = 'sid=demo', firstReadUnavailable = false, bookingReply, ticketReply } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'bus-preparation-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -53,8 +53,9 @@ async function fixture(t, { initialCookie = 'sid=demo', firstReadUnavailable = f
     }
     if (opts.method === 'POST' && pathname === '/api/tickets/book') {
       posts.push({ at: Date.now(), cookie, body: JSON.parse(opts.body) });
-      return Response.json({ id: 9 });
+      return bookingReply ? bookingReply() : Response.json({ id: 9 });
     }
+    if (pathname === '/api/tickets/latest' && ticketReply) return ticketReply(departure);
     return Response.json({ message: 'Unexpected request' }, { status: 404 });
   });
 
@@ -111,3 +112,33 @@ test('after a 503 the listed departure is verified before opening and booked at 
   assert.ok(f.reads[1] < f.opensAt, 'recovery lookup started after opening');
   f.checkBooking('sid=demo');
 });
+
+for (const retryAfter of [0, 1]) {
+  const timing = retryAfter ? 'honors Retry-After before checking the ticket' : 'checks the ticket immediately';
+  test(`an ambiguous booking ${timing} and confirms without a duplicate`, { timeout: 5000 }, async t => {
+    let replyAt, timer, timerFired = false;
+    const checks = [];
+    t.after(() => clearTimeout(timer));
+    const f = await fixture(t, {
+      bookingReply() {
+        replyAt = performance.now();
+        // An immediate confirmation can finish before this timer gets a turn,
+        // even when the test process is briefly descheduled by the OS.
+        timer = setTimeout(() => { timerFired = true; }, 50);
+        const headers = retryAfter ? { 'Retry-After': String(retryAfter) } : {};
+        return new Response(null, { status: 503, headers });
+      },
+      ticketReply(dep) {
+        checks.push({ elapsed: performance.now() - replyAt, timerFired });
+        return Response.json({ id: 19, departure_id: dep.id, status: 'booked' });
+      },
+    });
+    const result = await f.run();
+    assert.ok(result.ok && result.recovered);
+    assert.equal(result.ticket.id, 19);
+    assert.equal(checks.length, 1);
+    if (retryAfter) assert.ok(checks[0].elapsed >= retryAfter * 1000, 'confirmation ignored Retry-After');
+    else assert.equal(checks[0].timerFired, false, 'first confirmation waited for another polling interval');
+    f.checkBooking('sid=demo');
+  });
+}

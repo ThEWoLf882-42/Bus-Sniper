@@ -58,20 +58,24 @@ ticket is still loading. If you arm immediately after the site lists your
 departure, the engine can use that same lookup for up to 250 ms. For scheduled
 trips, a fresh login check carries through to opening. If the site recovers
 just before opening, the app can recheck a previously listed departure in
-advance and send the booking request at opening. If you press **Stop**
+advance and send the booking request at opening. When it is waiting for a
+departure to appear, the engine targets 2 ms between checks briefly around
+opening and 20 ms during the rest of the booking window. If you press **Stop**
 after the booking request was sent, the app waits for the reply.
 The log shows how long the first request took to send after the departure was
 ready, and how long the site took to respond.
 
 If the site is down at booking time, the plan stays armed and starts recovery
-checks every 250 ms while the site responds quickly. If a check takes longer,
+checks every 100 ms while the site responds quickly. If a check takes longer,
 the next one starts as soon as it finishes. The interval stays the same during
 long outages. The app honors the site's `Retry-After` and uses a longer pause
 when the site rate-limits a check without giving a wait time.
 It retries the same trip until the departure time, or for up to 30 minutes
 when the departure time is unknown. If a booking request may have gone through,
-the app checks for an existing ticket before retrying. If it cannot confirm the
-outcome, check **Your ticket** before starting a new plan.
+the app checks for an existing ticket as soon as the site allows it. It
+verifies that no ticket appeared after the first request had time to settle
+before sending another booking request. If it cannot confirm the outcome,
+check **Your ticket** before starting a new plan.
 
 The GUI shows your ticket number, assigned seat or waitlist position, and
 departure. Open **Passenger list** to see assigned seats and the waitlist.

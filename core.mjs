@@ -9,25 +9,27 @@ export { AccessError, checkAccessConfiguration } from './access.mjs';
 export const ORIGIN = process.env.BUS_ORIGIN ?? 'https://bus-med.1337.ma';
 const API = `${ORIGIN}/api`;
 const MAX_INFLIGHT = 4;    // parallel requests during the rush
-const BURST_GAP = 5;       // ms between requests right around the opening...
+const BURST_GAP = 2;       // ms between requests right around the opening...
 const BURST_BEFORE = 20;   // ...starting this long (+ one-way latency) before it
 const BURST_AFTER = 300;   // ...until this long after it
 const BURST_INFLIGHT = 8;
+const TIMER_LEAD = process.platform === 'win32' ? 16 : 0; // allow for the coarse Windows timer
 const PREP_LEAD = 75_000;  // re-check login + sync clock this long before opening
 const BOOKING_READ_TIMEOUT = 2500;
-const RECOVERY_INTERVAL = 250;
+const RECOVERY_INTERVAL = 100;
+const RECOVERY_LOOKUP_LEAD = 250; // give a pre-opening read time to finish
 const AMBIGUOUS_WRITE_PAUSE = 750;
 const CLOCK_SYNC_LEAD = 3000;
 const RATE_LIMIT_DELAY = 30_000;
 const UNKNOWN_DEPARTURE_WINDOW = 30 * 60_000;
-export const DEFAULTS = { early: null, interval: 40, duration: 15, dryRun: false };
+export const DEFAULTS = { early: null, interval: 20, duration: 15, dryRun: false };
 
 export class BusError extends Error {}
 class SiteUnavailable extends Error {
-  constructor(message, { cause, retryAfter = 0, t0 } = {}) {
+  constructor(message, { cause, retryAfter = 0, startedAt } = {}) {
     super(message, { cause });
     this.retryAfter = retryAfter;
-    this.readStartedAt = t0;
+    this.readStartedAt = startedAt;
   }
 }
 
@@ -40,6 +42,7 @@ let clockOffset = 0; // server clock minus local clock, ms
 let oneWay = 50;     // estimated one-way latency, ms
 let hasClockEstimate = false;
 export const serverNow = () => Date.now() + clockOffset;
+const monotonicNow = () => performance.now();
 export const clockInfo = () => ({ offset: Math.round(clockOffset), ping: Math.round(oneWay * 2) });
 
 // ---------- session ----------
@@ -450,11 +453,26 @@ function rush(route, trip, o) {
     const lookupSignal = o.signal ? AbortSignal.any([o.signal, lookupController.signal]) : lookupController.signal;
     let inflight = 0, shots = 0, lastMsg = '', finished = false, next = 0;
     let booking = false; // one booking request at a time: never risk two seats
+    let wakeTimer, wakeImmediate;
     const deadline = Math.max(opensAt, serverNow()) + o.duration * 1000;
     const burstFrom = opensAt - oneWay - BURST_BEFORE, burstTo = opensAt + BURST_AFTER;
+    const clearWake = () => {
+      clearTimeout(wakeTimer);
+      clearImmediate(wakeImmediate);
+    };
+    const wake = () => {
+      clearWake();
+      loop();
+    };
+    const scheduleWake = delay => {
+      if (delay > 0) wakeTimer = setTimeout(wake, delay);
+      else wakeImmediate = setImmediate(wake);
+    };
     const finish = r => {
       if (finished) return;
       finished = true;
+      clearWake();
+      o.signal?.removeEventListener('abort', wake);
       lookupController.abort();
       resolve({ ...r, shots });
     };
@@ -486,19 +504,17 @@ function rush(route, trip, o) {
       if (finished || published || !found) return;
       trip.dep = found;
       published = true;
+      next = opensAt;
       markDepartureReady(trip);
       lookupController.abort();
       say(serverNow() - opensAt, `departure #${found.id} appeared`);
-      inflight++;
-      book().catch(onErr).finally(() => inflight--);
     };
     const loop = () => {
       if (finished) return;
       const now = serverNow();
       // An already submitted request may still create a ticket. Wait for its
       // reply before stopping or moving to a fallback route.
-      if (booking && (o.signal?.aborted || now >= deadline)) return setTimeout(loop, 25);
-      if (!o.signal?.aborted && !published && inflight && now >= deadline) return setTimeout(loop, 25);
+      if (booking || (!o.signal?.aborted && !published && inflight && now >= deadline)) return;
       if (o.signal?.aborted) {
         const reason = o.signal.reason;
         return finish(reason instanceof AccessError
@@ -508,23 +524,30 @@ function rush(route, trip, o) {
       if (now >= deadline) return finish({ ok: false, reason: `no luck after ${o.duration}s (last answer: ${lastMsg || 'none'})` });
       if (published && now < opensAt) {
         // The departure is ready. Wake at opening instead of polling it again.
-        return now < opensAt - 20 ? setTimeout(loop, opensAt - now - 20) : setImmediate(loop);
+        return scheduleWake(opensAt - now - 20);
       }
       const burst = now >= burstFrom && now <= burstTo;
       if (burst && next > now + BURST_GAP) next = now; // don't carry the slow pace into the burst
-      if (now >= next && !(published && booking) && inflight < (burst ? BURST_INFLIGHT : MAX_INFLIGHT)) {
+      if (now >= next && (published || inflight < (burst ? BURST_INFLIGHT : MAX_INFLIGHT))) {
         next = now + (burst ? BURST_GAP : o.interval);
         inflight++;
         const attempt = published ? book().catch(onErr) : look().catch(e => { if (!finished && !published) onErr(e); });
-        attempt.finally(() => inflight--);
+        attempt.finally(() => {
+          inflight--;
+          wake();
+        });
+        if (booking) return; // the booking reply will wake the scheduler
       }
       // spin through the burst (responses still get handled between turns),
       // otherwise sleep until the next request or the burst, whichever is first
       const t = serverNow();
-      if (t >= burstFrom - 20 && t <= burstTo) return setImmediate(loop);
+      if (t >= burstFrom - 20 && t <= burstTo) return scheduleWake(0);
       const untilBurst = t < burstFrom - 20 ? burstFrom - 20 - t : Infinity;
-      setTimeout(loop, Math.max(5, Math.min(next - t, untilBurst)));
+      const untilWake = Math.min(next - t, untilBurst);
+      if (TIMER_LEAD && untilWake > 0) return scheduleWake(untilWake - TIMER_LEAD);
+      scheduleWake(Math.max(5, untilWake));
     };
+    o.signal?.addEventListener('abort', wake, { once: true });
     loop();
   });
 }
@@ -593,12 +616,13 @@ const readOutage = error => ({ outage: true, retryAfter: error.retryAfter, readS
 async function recoverBooking(route, trip, firstFailure, o) {
   const { signal } = o;
   let { uncertain = false, shots = 0 } = firstFailure;
-  let lastProbeAt = firstFailure.readStartedAt ?? Date.now();
-  let waitUntilAllowed = Date.now() + (firstFailure.retryAfter ?? 0);
-  let verifyAbsenceAt = uncertain ? Date.now() + AMBIGUOUS_WRITE_PAUSE : 0;
+  const detectedAt = monotonicNow();
+  let nextProbeAt = uncertain ? detectedAt : (firstFailure.readStartedAt ?? detectedAt) + RECOVERY_INTERVAL;
+  let waitUntilAllowed = detectedAt + (firstFailure.retryAfter ?? 0);
+  let verifyAbsenceAt = uncertain ? detectedAt + AMBIGUOUS_WRITE_PAUSE : 0;
   let deadline = recoveryDeadline(route, trip);
-  let canCheckAhead = !uncertain && trip.dep?.id != null && trip.scheduled !== null &&
-    (o.early == null || o.early >= RECOVERY_INTERVAL);
+  const lookupLead = Math.min(o.early ?? RECOVERY_LOOKUP_LEAD, RECOVERY_LOOKUP_LEAD);
+  let canCheckAhead = !uncertain && trip.dep?.id != null && trip.scheduled !== null && lookupLead >= RECOVERY_INTERVAL;
   const unconfirmed = { ok: false, fatal: true, unconfirmed: true };
   o.onPhase?.('recovering', null, route);
   o.log(`[${label(route)}] Bus site unavailable. Waiting to retry until ${clock(deadline)}.`);
@@ -607,17 +631,26 @@ async function recoverBooking(route, trip, firstFailure, o) {
     while (!signal?.aborted && serverNow() < deadline) {
       // A timed-out read already used some or all of its retry interval.
       // A server-directed wait is still measured from the failed response.
-      const now = Date.now();
-      const permittedIn = Math.max(0, lastProbeAt + RECOVERY_INTERVAL - now, waitUntilAllowed - now);
+      const now = monotonicNow();
+      const permittedAt = Math.max(nextProbeAt, waitUntilAllowed);
+      const permittedIn = Math.max(0, permittedAt - now);
       let lookupIn = trip.retryFrom - serverNow();
       // Recheck a previously listed departure before opening if a whole probe
       // interval fits. An empty response still leaves the opening probe on time.
-      if (canCheckAhead && lookupIn >= permittedIn + RECOVERY_INTERVAL) lookupIn -= RECOVERY_INTERVAL;
+      if (canCheckAhead) {
+        const lead = Math.min(lookupLead, lookupIn - permittedIn);
+        if (lead >= RECOVERY_INTERVAL) lookupIn -= lead;
+      }
       canCheckAhead = false;
       const delay = Math.max(permittedIn, lookupIn);
-      if (delay > 0) await sleep(Math.min(deadline - serverNow(), delay), signal);
+      if (delay > 0) {
+        const until = Math.min(now + delay, monotonicNow() + deadline - serverNow());
+        await sleepUntil(until, signal, monotonicNow, TIMER_LEAD || 1);
+      }
       if (serverNow() >= deadline) break;
-      lastProbeAt = Date.now();
+      const probeStartedAt = monotonicNow();
+      if (probeStartedAt < permittedAt) continue;
+      nextProbeAt = probeStartedAt + RECOVERY_INTERVAL;
       waitUntilAllowed = 0;
 
       try {
@@ -629,7 +662,7 @@ async function recoverBooking(route, trip, firstFailure, o) {
           if (ticket) return { ok: true, recovered: true, ticket, dep: trip.dep, shots };
           // A positive match can confirm immediately. Check again after the
           // original write has had time to settle before acting on absence.
-          if (lastProbeAt < verifyAbsenceAt) continue;
+          if (probeStartedAt < verifyAbsenceAt) continue;
         }
 
         const dep = await findDeparture(route, { id: trip.dep?.id, login: o.login, cookie, signal });
@@ -648,9 +681,9 @@ async function recoverBooking(route, trip, firstFailure, o) {
         if (result.message) o.log(`[${label(route)}] ${result.message}`);
         if (result.outage) {
           uncertain = result.uncertain;
-          lastProbeAt = Date.now();
-          verifyAbsenceAt = lastProbeAt + AMBIGUOUS_WRITE_PAUSE;
-          waitUntilAllowed = lastProbeAt + (result.retryAfter ?? 0);
+          nextProbeAt = monotonicNow();
+          verifyAbsenceAt = nextProbeAt + AMBIGUOUS_WRITE_PAUSE;
+          waitUntilAllowed = nextProbeAt + (result.retryAfter ?? 0);
         } else if (!result.retry) {
           return { ...result, recovered: result.ok, shots };
         } else {
@@ -662,7 +695,7 @@ async function recoverBooking(route, trip, firstFailure, o) {
           if (uncertain) return unconfirmed;
           throw e;
         }
-        waitUntilAllowed = Date.now() + e.retryAfter;
+        waitUntilAllowed = monotonicNow() + e.retryAfter;
       }
     }
   } catch (e) {
@@ -740,12 +773,13 @@ const siteUnavailable = r => r.status === 408 || r.status >= 500 ||
 function checkReadAvailability(response, label) {
   if (response.status === 429) {
     const retryAfter = response.retryAfter > 0 ? response.retryAfter : RATE_LIMIT_DELAY;
-    throw new SiteUnavailable(`${label} was rate limited.`, { t0: response.t0, retryAfter });
+    throw new SiteUnavailable(`${label} was rate limited.`, { startedAt: response.startedAt, retryAfter });
   }
   if (siteUnavailable(response)) throw new SiteUnavailable(`${label} returned HTTP ${response.status}.`, response);
 }
 
 async function request(method, path, body, cookie, signal, timeoutMs = 8000) {
+  const startedAt = monotonicNow();
   const t0 = Date.now();
   const timeout = AbortSignal.timeout(timeoutMs);
   let retryAfter = 0;
@@ -766,7 +800,7 @@ async function request(method, path, body, cookie, signal, timeoutMs = 8000) {
     const t1 = Date.now();
     const retry = res.headers.get('retry-after');
     retryAfter = /^\d+$/.test(retry ?? '') ? Number(retry) * 1000 : Math.max(0, Date.parse(retry) - t1) || 0;
-    const result = { ok: res.ok, status: res.status, t0, t1, date: res.headers.get('date'), retryAfter };
+    const result = { ok: res.ok, status: res.status, t0, t1, startedAt, date: res.headers.get('date'), retryAfter };
     // These statuses already tell us to back off. A proxy can send the status
     // and Retry-After promptly while its error page takes seconds to finish.
     if (res.status === 429 || res.status === 408 || res.status >= 500) {
@@ -779,7 +813,7 @@ async function request(method, path, body, cookie, signal, timeoutMs = 8000) {
     return { ...result, data };
   } catch (e) {
     signal?.throwIfAborted();
-    throw new SiteUnavailable(`Could not reach the bus site (${e.cause?.code ?? e.name}).`, { cause: e, t0, retryAfter });
+    throw new SiteUnavailable(`Could not reach the bus site (${e.cause?.code ?? e.name}).`, { cause: e, startedAt, retryAfter });
   }
 }
 
@@ -834,12 +868,12 @@ function sleep(ms, signal) {
 
 // Near the target time, check each event-loop turn so pending I/O and Stop
 // can still run without waiting on a coarse timer.
-async function sleepUntil(t, signal) {
+async function sleepUntil(t, signal, now = serverNow, lead = 25) {
   for (;;) {
     signal?.throwIfAborted();
-    const left = t - serverNow();
+    const left = t - now();
     if (left <= 0) return;
-    if (left > 30) await sleep(left - 25, signal);
+    if (left > lead + 5) await sleep(left - lead, signal);
     else await new Promise(resolve => setImmediate(resolve));
   }
 }
