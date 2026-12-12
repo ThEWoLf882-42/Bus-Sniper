@@ -44,6 +44,11 @@ your 42 login. Without a valid access file the app refuses to book.
 Enable **Lock screen when the plan finishes** before arming to lock the
 workstation when the plan ends, including if it fails. The GUI remembers your
 choice. Dry runs and plans you stop manually skip the lock.
+
+On a 1337 Linux workstation, launch the app from the desktop terminal so it can
+use the campus locker. Run `node bus.mjs --test-screen-lock` to test the lock
+immediately without signing in or booking a seat.
+
 On macOS the launcher may need permission to send the system shortcut.
 [Apple’s GUI scripting guide](https://developer.apple.com/library/archive/documentation/LanguagesUtilities/Conceptual/MacAutomationScriptingGuide/AutomatetheUserInterface.html)
 

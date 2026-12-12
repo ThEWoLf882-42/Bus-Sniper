@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
@@ -12,9 +12,7 @@ export async function lockScreen() {
   let commands, failure;
   switch (process.platform) {
     case 'linux':
-      commands = [['xdg-screensaver', 'lock'], ['loginctl', '--no-ask-password', 'lock-session']];
-      failure = 'The desktop did not accept the screen lock. Check that this session supports xdg-screensaver or loginctl.';
-      break;
+      return lockLinuxScreen();
     case 'win32':
       commands = [['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsLock, 'utf16le').toString('base64')]];
       failure = 'Windows could not lock this desktop session.';
@@ -37,4 +35,63 @@ export async function lockScreen() {
     }
   }
   throw new Error(failure, { cause });
+}
+
+async function lockLinuxScreen() {
+  // 42 workstations can use their own locker outside the desktop's lock service.
+  try {
+    await requestCampusLock();
+    return 'ft_lock';
+  } catch {
+    // Try the installed desktop services if the campus command is unavailable.
+  }
+
+  const seatPath = process.env.XDG_SEAT_PATH ?? '';
+  const sessionId = process.env.XDG_SESSION_ID ?? '';
+  const commands = [
+    ...(/^\/org\/freedesktop\/DisplayManager\/Seat\w+$/.test(seatPath) ? [['dm-tool', 'lock']] : []),
+    ['gdbus', 'call', '--session', '--dest', 'org.gnome.ScreenSaver',
+      '--object-path', '/org/gnome/ScreenSaver', '--method', 'org.gnome.ScreenSaver.Lock'],
+    ...['/ScreenSaver', '/org/freedesktop/ScreenSaver'].map(path => [
+      'gdbus', 'call', '--session', '--dest', 'org.freedesktop.ScreenSaver',
+      '--object-path', path, '--method', 'org.freedesktop.ScreenSaver.Lock',
+    ]),
+    ['xflock4'],
+    ['light-locker-command', '--lock'],
+    ['xdg-screensaver', 'lock'],
+    ['loginctl', '--no-ask-password', 'lock-session',
+      ...(/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(sessionId) ? [sessionId] : [])],
+  ];
+
+  let cause;
+  for (const [command, ...args] of commands) {
+    try {
+      await run(command, args, { timeout: 3000 });
+      return command;
+    } catch (error) {
+      cause = error;
+    }
+  }
+  throw new Error('The desktop did not accept the screen lock. Start Bus Sniper from the workstation’s own desktop terminal.', { cause });
+}
+
+function requestCampusLock() {
+  return new Promise((resolve, reject) => {
+    // A locker may stay in the foreground until unlock. Leave it running
+    // independently while still catching missing commands and launch failures.
+    const child = spawn('ft_lock', [], { detached: true, stdio: 'ignore' });
+    const startup = setTimeout(() => {
+      child.unref();
+      resolve();
+    }, 1000);
+    child.once('error', error => {
+      clearTimeout(startup);
+      reject(error);
+    });
+    child.once('exit', (code, signal) => {
+      clearTimeout(startup);
+      if (code === 0) resolve();
+      else reject(new Error(`ft_lock exited with ${signal ?? code}`));
+    });
+  });
 }

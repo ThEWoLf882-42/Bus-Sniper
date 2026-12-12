@@ -203,7 +203,7 @@ function startJob(ids, { dryRun, lockOnFinish }) {
       j.running = false;
       if (j.lockScreen && !controller.signal.aborted && j.phase !== 'stopped') {
         lockScreen().then(
-          () => log('Screen lock requested.'),
+          method => log(method ? `Screen lock requested via ${method}.` : 'Screen lock requested.'),
           error => log(`Could not lock the screen: ${error.message}`),
         );
       }

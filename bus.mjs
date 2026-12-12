@@ -29,6 +29,7 @@ Options
       --12h              show times as 9:00 PM instead of 21:00
       --dry-run          do everything except send the booking request
       --lock-screen      lock your session when a real booking plan finishes
+      --test-screen-lock lock your session now, report the method, then exit
       --early <ms>       start looking for the departure before opening (default: auto)
       --interval <ms>    gap between requests, except during the 5ms burst
                          from just before to 300ms after opening (default 40)
@@ -50,6 +51,10 @@ const tty = process.stdout.isTTY;
 const log = s => { if (tty) process.stdout.write('\r\x1b[K'); console.log(s); };
 
 async function main() {
+  if (opt.testScreenLock) {
+    if (!await requestScreenLock()) process.exitCode = 1;
+    return;
+  }
   bus.checkAccessConfiguration();
   bus.useCookieFile(resolve(opt.cookieFile ?? join(HERE, 'cookie.txt')));
   if (opt.login) await logIn();
@@ -76,6 +81,7 @@ async function main() {
   console.log(`\nPlan: ${targets.map(t => bus.label(t.route)).join('  then  ')}\n`);
 
   bus.keepAwake();
+  const lockAfterPlan = opt.lockScreen && !opt.dryRun;
   const r = await bus.runPlan(targets.map(t => t.route), {
     login: me.login,
     departures: new Map(targets.map(({ route, dep }) => [route.id, dep])),
@@ -87,11 +93,11 @@ async function main() {
     tick: opensAt => tty && process.stdout.write(`\r\x1b[K  opens in ${bus.dur(opensAt - bus.serverNow())}`),
     relogin: logIn,
   }).catch(async error => {
-    if (error?.name !== 'AbortError' && error?.code !== 'ABORT_ERR') await lockAfterPlan();
+    if (lockAfterPlan && error?.name !== 'AbortError' && error?.code !== 'ABORT_ERR') await requestScreenLock();
     throw error;
   });
   log(`\n${bus.describeResult(r)}`);
-  if (!r.stopped) await lockAfterPlan();
+  if (lockAfterPlan && !r.stopped) await requestScreenLock();
   if ((r.ok && !r.dry) || r.already) {
     const t = await bus.latestTicket();
     if (t) console.log('Your ticket:', inspect(t, { depth: 2, breakLength: 120 }));
@@ -99,13 +105,14 @@ async function main() {
   if (!r.ok && !r.already) process.exitCode = 1;
 }
 
-async function lockAfterPlan() {
-  if (!opt.lockScreen || opt.dryRun) return;
+async function requestScreenLock() {
   try {
-    await lockScreen();
-    log('Screen lock requested.');
+    const method = await lockScreen();
+    log(method ? `Screen lock requested via ${method}.` : 'Screen lock requested.');
+    return true;
   } catch (e) {
     console.error(`Could not lock the screen: ${e.message}`);
+    return false;
   }
 }
 
@@ -170,6 +177,7 @@ function parseArgs(argv) {
       case '-r': case '--route': o.routes.push(...next().split(',').map(s => s.trim()).filter(Boolean)); break;
       case '--dry-run': o.dryRun = true; break;
       case '--lock-screen': o.lockScreen = true; break;
+      case '--test-screen-lock': o.testScreenLock = true; break;
       case '--early': o.early = num(next(), a); break;
       case '--interval': o.interval = Math.max(10, num(next(), a)); break;
       case '--duration': o.duration = num(next(), a); break;
