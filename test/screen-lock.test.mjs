@@ -69,17 +69,25 @@ test('Linux screen locking uses the first available locker', async t => {
     assert.deepEqual(calls.splice(0), [['ft_lock']]);
   });
 
-  await t.test('ft_lock exiting with an error falls through to the LightDM seat', async () => {
-    ftLock = 'failed';
+  await t.test('LightDM takes precedence even when ft_lock exits successfully', async () => {
+    ftLock = 'succeeded';
     process.env.XDG_SEAT_PATH = '/org/freedesktop/DisplayManager/Seat0';
     accept = command => command === 'dm-tool';
     assert.equal(await lockScreen(), 'dm-tool');
-    assert.deepEqual(calls.splice(0), [['ft_lock'], ['dm-tool', 'lock']]);
+    assert.deepEqual(calls.splice(0), [['dm-tool', 'lock']]);
+    delete process.env.XDG_SEAT_PATH;
+  });
+
+  await t.test('LightDM tries its companion locker if dm-tool fails', async () => {
+    process.env.XDG_SEAT_PATH = '/org/freedesktop/DisplayManager/Seat0';
+    accept = command => command === 'light-locker-command';
+    assert.equal(await lockScreen(), 'light-locker-command');
+    assert.deepEqual(calls.splice(0), [['dm-tool', 'lock'], ['light-locker-command', '--lock']]);
     delete process.env.XDG_SEAT_PATH;
   });
 
   await t.test('direct D-Bus lockers are tried before generic commands', async () => {
-    ftLock = 'missing';
+    ftLock = 'failed';
     accept = (command, args) => command === 'gdbus' && args.includes('org.freedesktop.ScreenSaver.Lock');
     assert.equal(await lockScreen(), 'gdbus');
     const attempts = calls.splice(0);
@@ -89,6 +97,7 @@ test('Linux screen locking uses the first available locker', async t => {
   });
 
   await t.test('desktop fallbacks precede loginctl, which targets the current session', async () => {
+    ftLock = 'missing';
     process.env.XDG_SESSION_ID = 'c42';
     accept = command => command === 'loginctl';
     assert.equal(await lockScreen(), 'loginctl');

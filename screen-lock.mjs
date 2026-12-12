@@ -38,18 +38,14 @@ export async function lockScreen() {
 }
 
 async function lockLinuxScreen() {
-  // 42 workstations can use their own locker outside the desktop's lock service.
-  try {
-    await requestCampusLock();
-    return 'ft_lock';
-  } catch {
-    // Try the installed desktop services if the campus command is unavailable.
-  }
-
   const seatPath = process.env.XDG_SEAT_PATH ?? '';
   const sessionId = process.env.XDG_SESSION_ID ?? '';
+  const hasLightDmSeat = /^\/org\/freedesktop\/DisplayManager\/Seat\w+$/.test(seatPath);
+  const campusLock = ['ft_lock'];
+  const lightLocker = ['light-locker-command', '--lock'];
   const commands = [
-    ...(/^\/org\/freedesktop\/DisplayManager\/Seat\w+$/.test(seatPath) ? [['dm-tool', 'lock']] : []),
+    // An installed ft_lock can exit without locking this LightDM seat.
+    ...(hasLightDmSeat ? [['dm-tool', 'lock'], lightLocker] : [campusLock]),
     ['gdbus', 'call', '--session', '--dest', 'org.gnome.ScreenSaver',
       '--object-path', '/org/gnome/ScreenSaver', '--method', 'org.gnome.ScreenSaver.Lock'],
     ...['/ScreenSaver', '/org/freedesktop/ScreenSaver'].map(path => [
@@ -57,7 +53,7 @@ async function lockLinuxScreen() {
       '--object-path', path, '--method', 'org.freedesktop.ScreenSaver.Lock',
     ]),
     ['xflock4'],
-    ['light-locker-command', '--lock'],
+    ...(hasLightDmSeat ? [campusLock] : [lightLocker]),
     ['xdg-screensaver', 'lock'],
     ['loginctl', '--no-ask-password', 'lock-session',
       ...(/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(sessionId) ? [sessionId] : [])],
@@ -66,7 +62,8 @@ async function lockLinuxScreen() {
   let cause;
   for (const [command, ...args] of commands) {
     try {
-      await run(command, args, { timeout: 3000 });
+      if (command === 'ft_lock') await requestCampusLock();
+      else await run(command, args, { timeout: 3000 });
       return command;
     } catch (error) {
       cause = error;
