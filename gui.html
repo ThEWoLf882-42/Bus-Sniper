@@ -247,6 +247,7 @@
         <div class="result" id="result" hidden></div>
         <p class="notice" id="planLogin" hidden></p>
         <label class="check" id="dryWrap"><input type="checkbox" id="dry"> <span>Dry run &ndash; do everything except actually book (for testing)</span></label>
+        <label class="check" id="lockScreenWrap"><input type="checkbox" id="lockScreen"> <span>Lock screen when the plan finishes</span></label>
         <div class="actions">
           <button class="primary" id="go" disabled>Pick a bus</button>
           <button class="danger" id="stop" hidden>Stop</button>
@@ -593,12 +594,16 @@ function renderPlan() {
   if (res) { $('result').textContent = localize(res.text); $('result').className = `result ${res.ok || res.already ? 'good' : 'bad'}`; }
 
   $('dryWrap').hidden = !!job;
+  $('lockScreenWrap').hidden = !!job;
   $('clear').hidden = !!job || !targets.length;
   $('stop').hidden = !running;
   $('stop').disabled = job?.phase === 'stopping';
   $('reset').hidden = !job || running;
   $('go').hidden = !!job;
   $('awake').hidden = job && !running;
+  $('awake').textContent = running && job.lockScreen
+    ? 'Keep the console open. The screen will lock when the plan finishes.'
+    : 'Keep the console window open and the PC awake until it fires.';
   $('go').disabled = !targets.length || unavailable;
   $('go').textContent = !targets.length ? 'Pick a bus' : unavailable ? 'Remove unavailable buses' : open ? 'Book now' : `Arm - book at ${hms(opensAt)}`;
 
@@ -651,14 +656,22 @@ $('targets').addEventListener('click', e => {
 });
 $('clear').onclick = () => { setSel([]); render(); };
 $('dry').checked = store.get('dry', false);
-$('dry').onchange = e => store.set('dry', e.target.checked);
+$('dry').onchange = e => {
+  store.set('dry', e.target.checked);
+  $('lockScreen').disabled = e.target.checked;
+};
+$('lockScreen').checked = store.get('lockScreen', false);
+$('lockScreen').disabled = $('dry').checked;
+$('lockScreen').onchange = e => store.set('lockScreen', e.target.checked);
 
 async function act(btn, fn) {
   btn.disabled = true;
   try { await fn(); } catch (e) { alert(e.message); } finally { btn.disabled = false; render(); }
 }
 $('refresh').onclick = () => act($('refresh'), async () => apply(await call('/api/refresh', {})));
-$('go').onclick = () => act($('go'), async () => apply(await call('/api/start', { ids: sel, dryRun: $('dry').checked })));
+$('go').onclick = () => act($('go'), async () => apply(await call('/api/start', {
+  ids: sel, dryRun: $('dry').checked, lockScreen: !$('dry').checked && $('lockScreen').checked,
+})));
 $('stop').onclick = () => act($('stop'), async () => apply(await call('/api/stop', {})));
 $('reset').onclick = () => { dismissed = S.job.id; store.set('dismissed', dismissed); render(); };
 $('refreshTicket').onclick = () => act($('refreshTicket'), async () => {

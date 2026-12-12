@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { inspect } from 'node:util';
 import * as bus from './core.mjs';
 import { relogin, canLogin } from './login.mjs';
+import { lockScreen } from './screen-lock.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -27,6 +28,7 @@ Options
       --login            open the 42 login window and save the session
       --12h              show times as 9:00 PM instead of 21:00
       --dry-run          do everything except send the booking request
+      --lock-screen      lock your session when a real booking plan finishes
       --early <ms>       start looking for the departure before opening (default: auto)
       --interval <ms>    gap between requests, except during the 5ms burst
                          from just before to 300ms after opening (default 40)
@@ -84,13 +86,27 @@ async function main() {
     log,
     tick: opensAt => tty && process.stdout.write(`\r\x1b[K  opens in ${bus.dur(opensAt - bus.serverNow())}`),
     relogin: logIn,
+  }).catch(async error => {
+    if (error?.name !== 'AbortError' && error?.code !== 'ABORT_ERR') await lockAfterPlan();
+    throw error;
   });
   log(`\n${bus.describeResult(r)}`);
+  if (!r.stopped) await lockAfterPlan();
   if ((r.ok && !r.dry) || r.already) {
     const t = await bus.latestTicket();
     if (t) console.log('Your ticket:', inspect(t, { depth: 2, breakLength: 120 }));
   }
   if (!r.ok && !r.already) process.exitCode = 1;
+}
+
+async function lockAfterPlan() {
+  if (!opt.lockScreen || opt.dryRun) return;
+  try {
+    await lockScreen();
+    log('Screen lock requested.');
+  } catch (e) {
+    console.error(`Could not lock the screen: ${e.message}`);
+  }
 }
 
 async function logIn(deadline) {
@@ -153,6 +169,7 @@ function parseArgs(argv) {
       case '--12h': bus.useHour12(true); break;
       case '-r': case '--route': o.routes.push(...next().split(',').map(s => s.trim()).filter(Boolean)); break;
       case '--dry-run': o.dryRun = true; break;
+      case '--lock-screen': o.lockScreen = true; break;
       case '--early': o.early = num(next(), a); break;
       case '--interval': o.interval = Math.max(10, num(next(), a)); break;
       case '--duration': o.duration = num(next(), a); break;

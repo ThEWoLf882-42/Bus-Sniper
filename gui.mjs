@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import * as bus from './core.mjs';
 import { relogin, canLogin, findBrowser, openInBrowser } from './login.mjs';
+import { lockScreen } from './screen-lock.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TOKEN = randomBytes(16).toString('hex');
@@ -154,7 +155,7 @@ const state = () => ({
   job: job && { ...job, controller: undefined },
 });
 
-function startJob(ids, dryRun) {
+function startJob(ids, { dryRun, lockOnFinish }) {
   if (!Array.isArray(ids) || !ids.length) throw new bus.BusError('Pick at least one bus.');
   const selected = [...new Set(ids)].map(id => items.find(it => it.route.id === id));
   if (selected.some(it => !it || (!bus.isOpen(it.route, it.dep) && bus.nextOpening(it.route) === null))) {
@@ -165,7 +166,8 @@ function startJob(ids, dryRun) {
   const armedAt = bus.serverNow();
   const controller = new AbortController();
   job = {
-    id: Date.now(), login: user.login, dryRun, running: true, phase: 'starting', current: null, opensAt: null, log: [], result: null,
+    id: Date.now(), login: user.login, dryRun, lockScreen: lockOnFinish && !dryRun,
+    running: true, phase: 'starting', current: null, opensAt: null, log: [], result: null,
     targets: routes.map(r => ({ id: r.id, label: bus.label(r) })),
     controller,
   };
@@ -199,6 +201,12 @@ function startJob(ids, dryRun) {
       release();
       log(j.result.text);
       j.running = false;
+      if (j.lockScreen && !controller.signal.aborted && j.phase !== 'stopped') {
+        lockScreen().then(
+          () => log('Screen lock requested.'),
+          error => log(`Could not lock the screen: ${error.message}`),
+        );
+      }
       refresh().catch(() => {});
     }
   })();
@@ -255,7 +263,7 @@ const server = http.createServer(async (req, res) => {
         // exact departure before it tries to book it.
         bus.checkAccessConfiguration();
         bus.reloadCookie();
-        startJob(body.ids, !!body.dryRun);
+        startJob(body.ids, { dryRun: !!body.dryRun, lockOnFinish: body.lockScreen === true });
         return send(200, state());
       case 'POST /api/stop':
         if (job?.running) {

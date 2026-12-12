@@ -41,6 +41,12 @@ your 42 login. Without a valid access file the app refuses to book.
 3. Press **Arm**. Keep the console open; the PC is kept awake while armed
    (a closed laptop lid can still put it to sleep).
 
+Enable **Lock screen when the plan finishes** before arming to lock the
+workstation when the plan ends, including if it fails. The GUI remembers your
+choice. Dry runs and plans you stop manually skip the lock.
+On macOS the launcher may need permission to send the system shortcut.
+[Apple’s GUI scripting guide](https://developer.apple.com/library/archive/documentation/LanguagesUtilities/Conceptual/MacAutomationScriptingGuide/AutomatetheUserInterface.html)
+
 Arming uses the displayed selection, then the booking engine checks the account
 and departure. The GUI lets you arm as soon as routes load, even while your
 ticket is still loading. If you arm immediately after the site lists your
@@ -84,6 +90,7 @@ node bus.mjs            menu, then wait and book
 node bus.mjs --list     show buses and opening times
 node bus.mjs -r 152,120 book route 152, fallback 120
 node bus.mjs --login    log in, then exit
+node bus.mjs --lock-screen  lock the screen after a booking plan ends
 node bus.mjs --12h      times as 9:00 PM (the GUI has a 12h/24h switch, top right)
 node bus.mjs --help     all options
 ```
